@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+import logging
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -11,6 +12,8 @@ from lib_openm.model import CellFormat, Cube, Dimension, DimensionItem, OutlineN
 from lib_openm.technical_ids import AT_PREFIX, CHANNEL_TO_AT_ID, normalize_addr, normalize_technical_item_id
 from lib_openm.udf_registry import get_default_registry
 from lib_utils.jsonutil import dump_file, load_file
+
+logger = logging.getLogger(__name__)
 
 def _serialize_value(v: Any, hardcoded: bool = False) -> Any:
     """Serialize a value to JSON-compatible tagged format.
@@ -751,6 +754,45 @@ def load_workspace_profiled(path: str) -> tuple[Workspace, dict[str, Any]]:
 
     # After migration, rebuild outlines from graph so dim.outline reflects graph state
     sync_workspace_graph_to_outline(ws)
+
+    # X4 (plan-09): read-only divergence diagnostic. For every dimension
+    # with graph data, compare canonical effective order (flatten+tail)
+    # to dim.items. Divergence is never reconciled on load — only
+    # reported: a seq-dim mismatch is the dangerous subset because
+    # PREV/NEXT/POS resolve against items while the user sees outline
+    # order until the first reconciling edit.
+    t0 = time.perf_counter()
+    try:
+        from lib_openm.graph_mutation import compute_dim_items_graph_order
+
+        divergent: list[dict[str, Any]] = []
+        for dim_id, dim in ws.dimensions.items():
+            expected = compute_dim_items_graph_order(dim_id, ws)
+            if expected is None:
+                continue
+            actual = [it.id for it in dim.items]
+            if actual != expected:
+                divergent.append({
+                    "dim_id": dim_id,
+                    "dim_name": dim.name,
+                    "dim_type": dim.dim_type,
+                    "items_count": len(actual),
+                    "seq_divergent": dim.dim_type == "seq",
+                })
+        profile["order_divergence"] = divergent
+        if divergent:
+            seq_hits = [d for d in divergent if d["seq_divergent"]]
+            logger.warning(
+                "load_workspace: %d dimension(s) have graph order != items order "
+                "(%d sequential: %s) — divergence is preserved, not reconciled "
+                "(plan-09 X4; first structural edit rewrites items canonically)",
+                len(divergent), len(seq_hits),
+                ", ".join(d["dim_name"] for d in seq_hits) or "none",
+            )
+    except Exception as exc:  # diagnostic must never break a load
+        profile["order_divergence"] = {"error": str(exc)}
+        logger.warning("load_workspace: order-divergence diagnostic failed: %s", exc)
+    profile["timings_ms"]["order_divergence_diag"] = int((time.perf_counter() - t0) * 1000.0)
 
     profile["timings_ms"]["total"] = int((time.perf_counter() - t_total) * 1000.0)
     return ws, profile
