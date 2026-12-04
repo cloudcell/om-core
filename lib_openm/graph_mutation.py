@@ -275,6 +275,58 @@ def _invalidate_dim_outline(dim: "Dimension", ws: "Workspace") -> None:
     dim.invalidate_outline_cache()
 
 
+def compute_dim_items_graph_order(dim_id: str, ws: "Workspace") -> list[str] | None:
+    """Return canonical item order ``flatten(graph) + ungraphed tail``.
+
+    ``None`` when the dimension has no graph data. Ungraphed items keep
+    their prior ``dim.items`` relative order. Emission is deduped: an
+    item appearing under multiple nodes (multi-membership, corrupt
+    records) emits once at its first occurrence.
+    """
+    from lib_openm.outline_graph_bridge import _has_graph_data, rebuild_outline_from_graph
+
+    if not _has_graph_data(dim_id, ws):
+        return None
+    dim = _dim_id_to_dim(dim_id, ws)
+    outline = rebuild_outline_from_graph(dim, ws)
+
+    order: list[str] = []
+    seen: set[str] = set()
+
+    def _emit(nodes) -> None:
+        for node in nodes:
+            iid = getattr(node, "item_id", None)
+            if iid and iid not in seen:
+                seen.add(iid)
+                order.append(iid)
+            _emit(list(getattr(node, "children", []) or []))
+
+    _emit(outline)
+    item_ids = {it.id for it in dim.items}
+    # Stale item_refs (e.g. deleted items left in corrupt records) emit no
+    # coordinate — drop ids not present in dim.items.
+    order = [iid for iid in order if iid in item_ids]
+    order.extend(it.id for it in dim.items if it.id not in seen)
+    return order
+
+
+def sync_dim_items_from_graph(dim_id: str, ws: "Workspace") -> bool:
+    """Rewrite ``dim.items`` to canonical order (flatten + ungraphed tail).
+
+    plan-09 unified set/seq ops: ``items`` is canonical state; every
+    order-affecting graph mutation maintains this invariant at its commit
+    boundary. Returns True when a rewrite ran.
+    """
+    order = compute_dim_items_graph_order(dim_id, ws)
+    if order is None:
+        return False
+    dim = _dim_id_to_dim(dim_id, ws)
+    id_to_item = {it.id: it for it in dim.items}
+    dim.items = [id_to_item[iid] for iid in order]
+    dim.invalidate_outline_cache()
+    return True
+
+
 # ── decorator / context manager ──
 
 

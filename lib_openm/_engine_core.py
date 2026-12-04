@@ -3664,15 +3664,16 @@ class _EngineCore:
 
         outline = rebuild_outline_from_graph(dim, self._ws)
 
-        def _extract(nodes) -> list[str]:
+        def _extract(nodes, seen: set[str]) -> list[str]:
             result: list[str] = []
             for node in nodes:
-                if node.item_id:
+                if node.item_id and node.item_id not in seen:
+                    seen.add(node.item_id)
                     result.append(node.item_id)
-                result.extend(_extract(list(node.children)))
+                result.extend(_extract(list(node.children), seen))
             return result
 
-        graphed_ids = _extract(outline)
+        graphed_ids = _extract(outline, set())
         graphed_set = set(graphed_ids)
 
         # Collect unmaterialized items and sort by sparse override
@@ -3755,6 +3756,53 @@ class _EngineCore:
 
         # Report approximate count (not critical for correctness)
         return 0  # count not tracked; caller checks via node queries
+
+    # ------------------------------------------------------------------
+    # items<->graph sync (plan-09: items := flatten + ungraphed tail)
+    # ------------------------------------------------------------------
+
+    def _capture_col_key_snaps(self, dim_id: str) -> list[tuple[str, list[tuple[str, ...]], dict[int, int]]]:
+        """Snapshot col keys+widths for views with this dim on the col axis."""
+        affected: list[tuple[str, list[tuple[str, ...]], dict[int, int]]] = []
+        for view in self._ws.views.values():
+            if dim_id in view.col_dim_ids:
+                affected.append((view.id, self.view_col_keys(view.id), dict(view.col_widths)))
+        return affected
+
+    def _apply_items_sync_and_remap(
+        self,
+        dim_id: str,
+        affected: list[tuple[str, list[tuple[str, ...]], dict[int, int]]],
+    ) -> None:
+        """Sync dim.items to flatten+tail, then remap captured col widths."""
+        from lib_openm.graph_mutation import sync_dim_items_from_graph
+        sync_dim_items_from_graph(dim_id, self._ws)
+        for view_id, old_keys, old_widths in affected:
+            self._remap_view_col_widths(view_id, old_keys, old_widths)
+
+    @contextmanager
+    def _items_sync_scope(self, dim_id: str):
+        """Commit-boundary scope for graph mutations.
+
+        Captures col-key snapshots before the mutation, syncs
+        ``dim.items := flatten(graph) + ungraphed tail`` after, and
+        remaps index-keyed ``col_widths`` to the new visual keys.
+        Nesting is safe: an inner scope's remap is superseded by the
+        outer scope's original->final key matching.
+        """
+        affected = self._capture_col_key_snaps(dim_id)
+        yield
+        self._apply_items_sync_and_remap(dim_id, affected)
+        if os.environ.get("OM_ASSERT_ITEMS_SYNC"):
+            from lib_openm.graph_mutation import compute_dim_items_graph_order
+            expected = compute_dim_items_graph_order(dim_id, self._ws)
+            dim = self._ws.get_dimension(dim_id)
+            if expected is not None and dim is not None:
+                actual = [it.id for it in dim.items]
+                assert actual == expected, (
+                    f"items<->graph sync violation on {dim_id}: "
+                    f"items={actual} != flatten+tail={expected}"
+                )
 
     # ------------------------------------------------------------------
     # Hierarchy operations (Phase 6: GUI must not touch graph_mutation directly)
@@ -3892,7 +3940,7 @@ class _EngineCore:
                 if node_id == new_parent_node_id or _is_ancestor(node_id, new_parent_node_id):
                     raise ValueError(f"Cannot move node {node_id} under itself or its descendant")
 
-        with graph_mutation(dim_id, self._ws):
+        with self._items_sync_scope(dim_id), graph_mutation(dim_id, self._ws):
             # Step 1: Detach all selected nodes from current parent
             former_parents: set[str] = set()
             for node_id in node_ids:
@@ -4051,7 +4099,7 @@ class _EngineCore:
             roots = [n["node_id"] for n in _root_level_nodes(dim_id, self._ws)]
             group_insert_idx = roots.index(group_node_id) if group_node_id in roots else len(roots)
 
-        with graph_mutation(dim_id, self._ws):
+        with self._items_sync_scope(dim_id), graph_mutation(dim_id, self._ws):
             # Delete group from its parent
             if parent_edge:
                 _delete_edge_raw(parent_edge["edge_id"], self._ws)
@@ -4642,6 +4690,8 @@ class _EngineCore:
         # Capture root-level order before any mutations so we can preserve it.
         roots_before = [n["node_id"] for n in _root_level_nodes(dim_id, self._ws)]
 
+        affected_views = self._capture_col_key_snaps(dim_id)
+
         group_id = _create_group_node(dim_id, label, self._ws)
 
         if parent_group_id is not None:
@@ -4676,6 +4726,8 @@ class _EngineCore:
             # Apply explicit root ORD so the rebuild preserves visual order
             for i, node_id in enumerate(desired_roots):
                 _set_node_root_ord(node_id, i, self._ws)
+
+        self._apply_items_sync_and_remap(dim_id, affected_views)
 
         # Graph mutations write directly to Cube.set() bypassing the Engine
         # cache. Ensure views reading %RECNOD / %RECEDG get fresh data.
@@ -4723,6 +4775,8 @@ class _EngineCore:
         # Create dimension item
         item = dim.add_item(name)
 
+        affected_views = self._capture_col_key_snaps(dim_id)
+
         # Ensure graph node
         item_node_id = ensure_item_node(dim_id, item.id, self._ws, label=name)
 
@@ -4738,6 +4792,8 @@ class _EngineCore:
                 order = max(order, (edge["ord"] if edge["ord"] is not None else 0) + 1)
 
         aggregate_edge_id = _add_aggregate_edge(item_node_id, group_node_id, dim_id, order, self._ws)
+
+        self._apply_items_sync_and_remap(dim_id, affected_views)
 
         # Invalidate cache so next read rebuilds from graph
         dim.invalidate_outline_cache()

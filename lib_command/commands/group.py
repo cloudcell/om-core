@@ -19,6 +19,29 @@ def _get_ws(ctx):
     return ws
 
 
+from contextlib import contextmanager
+
+
+@contextmanager
+def _items_sync(ctx, dim_id: str):
+    """plan-09 commit-boundary: sync dim.items to flatten+tail after mutation.
+
+    Delegates to the engine scope (which also remaps col_widths) when an
+    engine with ``_items_sync_scope`` is on the context; otherwise performs
+    the workspace-level items sync only.
+    """
+    engine = getattr(ctx, "engine", None)
+    scope = getattr(engine, "_items_sync_scope", None) if engine is not None else None
+    if scope is not None:
+        with scope(dim_id):
+            yield
+        return
+    ws = _get_ws(ctx)
+    yield
+    from lib_openm.graph_mutation import sync_dim_items_from_graph
+    sync_dim_items_from_graph(dim_id, ws)
+
+
 def cmd_group_create(
     ctx,
     dim_id: str,
@@ -37,10 +60,11 @@ def cmd_group_create(
     from lib_openm.outline_graph_bridge import create_group_node, _add_member_edge
 
     ws = _get_ws(ctx)
-    group_id = create_group_node(dim_id, label, ws)
+    with _items_sync(ctx, dim_id):
+        group_id = create_group_node(dim_id, label, ws)
 
-    if parent_group_node_id:
-        _add_member_edge(group_id, parent_group_node_id, dim_id, order, ws)
+        if parent_group_node_id:
+            _add_member_edge(group_id, parent_group_node_id, dim_id, order, ws)
 
     ctx.status(f"Created group '{label}' ({group_id[:8]}...)")
     patch = OutlinePatch(
@@ -81,10 +105,11 @@ def cmd_group_add_items(
 
     ws = _get_ws(ctx)
     edge_ids: list[str] = []
-    for i, item_id in enumerate(item_ids):
-        item_node_id = ensure_item_node(dim_id, item_id, ws)
-        edge_id = _add_member_edge(item_node_id, group_node_id, dim_id, order + i, ws)
-        edge_ids.append(edge_id)
+    with _items_sync(ctx, dim_id):
+        for i, item_id in enumerate(item_ids):
+            item_node_id = ensure_item_node(dim_id, item_id, ws)
+            edge_id = _add_member_edge(item_node_id, group_node_id, dim_id, order + i, ws)
+            edge_ids.append(edge_id)
 
     ctx.status(f"Added {len(item_ids)} item(s) to group {group_node_id[:8]}...)")
     patch = OutlinePatch(
@@ -142,19 +167,20 @@ def cmd_group_remove_items(
         item_node_map[node_id] = item_id
 
     removed: list[str] = []
-    for edge_adr in list(recedgadr.items):
-        if edge_adr.name == "NUL":
-            continue
-        if recedg.get(("@.value", edge_adr.id, edge_dim_id)) != dim_id:
-            continue
-        if recedg.get(("@.value", edge_adr.id, edge_knd_id)) != "MEMBER_OF":
-            continue
-        if recedg.get(("@.value", edge_adr.id, edge_tgt_id)) != group_node_id:
-            continue
-        src = recedg.get(("@.value", edge_adr.id, edge_src_id))
-        if src in item_node_map:
-            _remove_edge(edge_adr.name, ws)
-            removed.append(item_node_map[src])
+    with _items_sync(ctx, dim_id):
+        for edge_adr in list(recedgadr.items):
+            if edge_adr.name == "NUL":
+                continue
+            if recedg.get(("@.value", edge_adr.id, edge_dim_id)) != dim_id:
+                continue
+            if recedg.get(("@.value", edge_adr.id, edge_knd_id)) != "MEMBER_OF":
+                continue
+            if recedg.get(("@.value", edge_adr.id, edge_tgt_id)) != group_node_id:
+                continue
+            src = recedg.get(("@.value", edge_adr.id, edge_src_id))
+            if src in item_node_map:
+                _remove_edge(edge_adr.name, ws)
+                removed.append(item_node_map[src])
 
     ctx.status(f"Removed {len(removed)} item(s) from group {group_node_id[:8]}...")
     patch = OutlinePatch(
@@ -205,25 +231,26 @@ def cmd_group_remove(
     edge_dim_id = _item_id(recedgfld, "DIM")
 
     removed_edges: list[str] = []
-    if cascade:
-        for edge_adr in list(recedgadr.items):
-            if edge_adr.name == "NUL":
-                continue
-            if recedg.get(("@.value", edge_adr.id, edge_dim_id)) != dim_id:
-                continue
-            src = recedg.get(("@.value", edge_adr.id, edge_src_id))
-            tgt = recedg.get(("@.value", edge_adr.id, edge_tgt_id))
-            if src == group_node_id or tgt == group_node_id:
-                _remove_edge(edge_adr.name, ws)
-                removed_edges.append(edge_adr.name)
+    with _items_sync(ctx, dim_id):
+        if cascade:
+            for edge_adr in list(recedgadr.items):
+                if edge_adr.name == "NUL":
+                    continue
+                if recedg.get(("@.value", edge_adr.id, edge_dim_id)) != dim_id:
+                    continue
+                src = recedg.get(("@.value", edge_adr.id, edge_src_id))
+                tgt = recedg.get(("@.value", edge_adr.id, edge_tgt_id))
+                if src == group_node_id or tgt == group_node_id:
+                    _remove_edge(edge_adr.name, ws)
+                    removed_edges.append(edge_adr.name)
 
-    # Mark node as inactive in %RECNOD
-    node_adr_id = _item_id(recnodadr, group_node_id)
-    if node_adr_id is not None:
-        act_id = _item_id(recnodfld, "ACT")
-        if act_id is not None:
-            recnod.set((node_adr_id, act_id), False)
-            recnod.user_override_addrs.add(("@.value", node_adr_id, act_id))
+        # Mark node as inactive in %RECNOD
+        node_adr_id = _item_id(recnodadr, group_node_id)
+        if node_adr_id is not None:
+            act_id = _item_id(recnodfld, "ACT")
+            if act_id is not None:
+                recnod.set((node_adr_id, act_id), False)
+                recnod.user_override_addrs.add(("@.value", node_adr_id, act_id))
 
     ctx.status(f"Removed group {group_node_id[:8]}... ({len(removed_edges)} edge(s))")
     patch = OutlinePatch(
