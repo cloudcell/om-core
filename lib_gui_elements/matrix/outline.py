@@ -516,10 +516,7 @@ class OutlineHelper:
                     self._sel_indices = {self._sel_row} if 0 <= self._sel_row < len(self._rows) else {0} if self._rows else set()
 
         dim = self._grid._workspace_read_model.get_dimension(dim_id)
-        # Do not allow reordering for sequential dimensions.
         if not dim:
-            return
-        if dim.get("dim_type", "set") == "seq":
             return
         items = list(dim.get("items", []))
         

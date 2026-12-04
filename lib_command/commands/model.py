@@ -627,7 +627,7 @@ def cmd_set_dimension_item_order(
     """Replace the flat dimension item order exactly with item_ids.
 
     Validates that item_ids is a permutation of the current dimension
-    item IDs. Rejects sequential dimensions.
+    item IDs. Works on both set and sequential dimensions.
     """
     if not dim_id:
         raise ValueError("dim_id is required")

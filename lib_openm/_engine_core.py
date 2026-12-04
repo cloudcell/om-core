@@ -3569,15 +3569,15 @@ class _EngineCore:
         """Replace the flat dimension item order exactly with item_ids.
 
         Validates that item_ids is a permutation of the current dimension
-        item IDs. Rejects sequential dimensions. Emits domain event.
+        item IDs. Works on both set and sequential dimensions. Emits domain event.
 
         With sparse graph overlay: if the dimension has graph data, this
         stores sparse root-order overrides for ungrouped items instead of
         clearing the outline.
         """
         dim = self.require_dimension_by_id(dim_id)
-        if getattr(dim, "dim_type", "set") == "seq":
-            raise ValueError(f"Cannot reorder sequential dimension: {dim_id}")
+        if dim.id == "@":
+            raise ValueError("Cannot reorder technical dimension '@'")
         current_ids = [it.id for it in dim.items]
         if set(item_ids) != set(current_ids):
             raise ValueError(
@@ -3600,31 +3600,32 @@ class _EngineCore:
         from lib_openm.outline_graph_bridge import _has_graph_data
 
         if _has_graph_data(dim_id, self._ws):
-            # Sparse mode: store root-order overrides for ungrouped items.
-            # Find which items are ungrouped (not in any graph edge).
-            from lib_openm.graph_mutation import _all_nodes_for_dim, _all_edges_for_dim
-            all_nodes = {n["node_id"]: n for n in _all_nodes_for_dim(dim_id, self._ws)}
-            grouped_ids: set[str] = set()
-            for edge in _all_edges_for_dim(dim_id, self._ws):
-                if edge["kind"] in ("MEMBER_OF", "AGGREG_OF"):
-                    src_node = all_nodes.get(edge["src"], {})
-                    if src_node.get("kind") == "ITEM_REF":
-                        ref = src_node.get("ref")
-                        if ref:
-                            grouped_ids.add(ref)
-
-            # Build sparse overrides for ungrouped items only
-            override: dict[str, int] = {}
-            for i, iid in enumerate(item_ids):
-                if iid not in grouped_ids:
-                    override[iid] = i
-
-            # Still reorder dim.items to keep flat canonical state in sync
+            # ADR-003 D3: flat permutation wins at root level — stamp
+            # root_ord on ungrouped ITEM_REF roots; group membership order
+            # inside groups is untouched.
+            from lib_openm.graph_mutation import (
+                _all_nodes_for_dim, _all_edges_for_dim, _set_node_root_ord,
+            )
             id_to_item = {it.id: it for it in dim.items}
             dim.items = [id_to_item[iid] for iid in item_ids]
 
-            # Store sparse override, preserve outline
-            object.__setattr__(dim, "_root_order_override", override)
+            grouped_srcs = {
+                e["src"] for e in _all_edges_for_dim(dim_id, self._ws)
+                if e["kind"] in ("MEMBER_OF", "AGGREG_OF")
+            }
+            pos = {iid: i for i, iid in enumerate(item_ids)}
+            for node in _all_nodes_for_dim(dim_id, self._ws):
+                if node.get("kind") != "ITEM_REF" or node["node_id"] in grouped_srcs:
+                    continue
+                ref = node.get("ref")
+                if ref in pos:
+                    _set_node_root_ord(node["node_id"], pos[ref], self._ws)
+            object.__setattr__(dim, "_root_order_override", None)
+            # Canonicalize: items := flatten + ungraphed tail — membership
+            # wins inside groups, so grouped items emit at their group's
+            # position rather than their permutation index.
+            from lib_openm.graph_mutation import sync_dim_items_from_graph
+            sync_dim_items_from_graph(dim_id, self._ws)
             dim.invalidate_outline_cache()
         else:
             # No graph data: classic flat reorder, clear outline
@@ -3894,6 +3895,8 @@ class _EngineCore:
         dim = self.require_dimension_by_id(dim_id)
         if dim is None:
             raise ValueError(f"Dimension {dim_id} not found")
+        if dim_id == "@":
+            raise ValueError("operation not permitted on technical dimension '@'")
 
         # Validate position/anchor consistency
         if position in ("before", "after") and anchor_node_id is None:
@@ -4067,6 +4070,8 @@ class _EngineCore:
         dim = self.require_dimension_by_id(dim_id)
         if dim is None:
             raise ValueError(f"Dimension {dim_id} not found")
+        if dim_id == "@":
+            raise ValueError("operation not permitted on technical dimension '@'")
 
         all_nodes = {n["node_id"]: n for n in _all_nodes_for_dim(dim_id, self._ws)}
         if group_node_id not in all_nodes:
@@ -4169,6 +4174,8 @@ class _EngineCore:
 
     def move_items_to_group(self, dim_id: str, item_ids: list[str], group_node_id: str) -> None:
         """Move items under a group. Resolves item IDs to node IDs, then calls move_nodes."""
+        if dim_id == "@":
+            raise ValueError("operation not permitted on technical dimension '@'")
         from lib_openm.graph_mutation import _find_item_ref_node_id, _ensure_item_ref_node_raw
         node_ids = []
         for item_id in item_ids:
@@ -4182,6 +4189,8 @@ class _EngineCore:
 
     def ungroup_items(self, dim_id: str, item_ids: list[str]) -> None:
         """Detach items from parent group and promote to root."""
+        if dim_id == "@":
+            raise ValueError("operation not permitted on technical dimension '@'")
         from lib_openm.graph_mutation import _find_item_ref_node_id
         node_ids = []
         for item_id in item_ids:
@@ -4548,6 +4557,8 @@ class _EngineCore:
 
         Preserves old label internally so rule reference updates have old → new.
         """
+        if dim_id == "@":
+            raise ValueError("operation not permitted on technical dimension '@'")
         from lib_openm.graph_mutation import rename_group_node as _rename_group_node_raw
         from lib_openm.graph_mutation import _read_node_meta
 
@@ -4594,6 +4605,8 @@ class _EngineCore:
         Internally: item_ids → ensure_item_nodes → move_nodes(...)
         Returns created/resolved node_ids.
         """
+        if dim_id == "@":
+            raise ValueError("operation not permitted on technical dimension '@'")
         from lib_openm.outline_graph_bridge import ensure_item_node
         node_ids = []
         for item_id in item_ids:
@@ -4627,6 +4640,8 @@ class _EngineCore:
         dim = self._ws.get_dimension(dim_id)
         if not dim:
             raise ValueError(f"Dimension not found: {dim_id}")
+        if dim_id == "@":
+            raise ValueError("operation not permitted on technical dimension '@'")
 
         # Validate against dimension item names
         clean_name = label.strip().casefold()
@@ -4643,49 +4658,6 @@ class _EngineCore:
         if outline and not _has_graph_data(dim_id, self._ws):
             from lib_openm.outline_graph_bridge import migrate_outline_to_graph
             migrate_outline_to_graph(dim, self._ws)
-
-        # Validate partial group membership: if any selected item is already
-        # in a group, ALL members of that group must also be selected.
-        if child_item_ids:
-            from lib_openm.graph_mutation import (
-                _find_item_ref_node_id,
-                _display_parent_edge,
-                _all_edges_for_dim,
-                _all_nodes_for_dim,
-            )
-            selected_set = set(child_item_ids)
-            all_nodes = {n["node_id"]: n for n in _all_nodes_for_dim(dim_id, self._ws)}
-            all_edges = _all_edges_for_dim(dim_id, self._ws)
-            for item_id in child_item_ids:
-                nid = _find_item_ref_node_id(dim_id, item_id, self._ws)
-                if nid is None:
-                    continue
-                parent_edge = _display_parent_edge(nid, dim_id, self._ws)
-                if parent_edge is None:
-                    continue
-                parent_id = parent_edge["tgt"]
-                parent_node = all_nodes.get(parent_id)
-                if parent_node is None or parent_node.get("kind") != "GROUP":
-                    continue
-                # Collect all item IDs that are children of this parent group
-                group_members: set[str] = set()
-                for edge in all_edges:
-                    if edge["tgt"] == parent_id and edge["kind"] == "MEMBER_OF":
-                        child_nid = edge["src"]
-                        child_node = all_nodes.get(child_nid)
-                        if child_node and child_node.get("kind") == "ITEM_REF":
-                            ref = child_node.get("ref")
-                            if ref:
-                                group_members.add(ref)
-                # Check if selection includes all group members
-                if not group_members.issubset(selected_set):
-                    missing = group_members - selected_set
-                    parent_label = parent_node.get("label", parent_id)
-                    raise ValueError(
-                        f"Cannot create group '{label}': item is part of group "
-                        f"'{parent_label}' but not all members of that group "
-                        f"are selected (missing {len(missing)} item(s))."
-                    )
 
         # Capture root-level order before any mutations so we can preserve it.
         roots_before = [n["node_id"] for n in _root_level_nodes(dim_id, self._ws)]
@@ -4753,6 +4725,8 @@ class _EngineCore:
         dim = self._ws.get_dimension(dim_id)
         if not dim:
             raise ValueError(f"Dimension not found: {dim_id}")
+        if dim_id == "@":
+            raise ValueError("operation not permitted on technical dimension '@'")
 
         # Validate: must not conflict with existing group
         clean_name = name.casefold().strip()
@@ -7582,7 +7556,7 @@ class _EngineCore:
                 base_addr: tuple[str, ...],
                 cube_name: str | None = None,
             ) -> float:
-                """Return the maximum position (count of items) in a sequential dimension."""
+                """Return the maximum position (count of items) in a dimension."""
                 target_cube, seeded_addr = _select_cube_and_seed_addr(cube_name, base_addr)
                 dim = next(
                     (

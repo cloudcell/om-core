@@ -34,7 +34,7 @@ class Dimension:
     name: str
     items: list[DimensionItem] = field(default_factory=list)
     outline: list["OutlineNode"] = field(default_factory=list)
-    dim_type: str = "set"  # "set" (unordered) or "seq" (ordered, only extend at ends)
+    dim_type: str = "set"  # "set" (unordered) or "seq" (ordered; both support full structural ops)
     is_technical: bool = False  # True for system dimensions like '@' (cannot rename/delete)
     _outline_cache: list["OutlineNode"] | None = field(default=None, repr=False)
     # Sparse root-level order overrides for ungrouped items.
@@ -67,7 +67,7 @@ class Dimension:
             if it.name.strip().casefold() == clean_name:
                 raise ValueError(f"Duplicate item name in dimension '{self.name}': {name}")
         item = DimensionItem(id=new_id("item"), name=name.strip())
-        if self.dim_type == "seq" and position == "prepend":
+        if position == "prepend":
             self.items.insert(0, item)
         else:
             self.items.append(item)
