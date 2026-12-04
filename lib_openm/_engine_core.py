@@ -3631,6 +3631,7 @@ class _EngineCore:
             # No graph data: classic flat reorder, clear outline
             id_to_item = {it.id: it for it in dim.items}
             dim.items = [id_to_item[iid] for iid in item_ids]
+            object.__setattr__(dim, "_root_order_override", None)
             object.__setattr__(dim, "_outline_cache", None)
             object.__setattr__(dim, "outline", [])
 
@@ -3677,11 +3678,10 @@ class _EngineCore:
         graphed_ids = _extract(outline, set())
         graphed_set = set(graphed_ids)
 
-        # Collect unmaterialized items and sort by sparse override
+        # Unmaterialized items keep their dim.items relative order
+        # (ADR-003 D4: _root_order_override consumer removed — the
+        # deprecated field is loaded but inert).
         ungraphed = [it for it in dim.items if it.id not in graphed_set]
-        override = getattr(dim, "_root_order_override", {}) or {}
-        if override:
-            ungraphed.sort(key=lambda it: override.get(it.id, 999999))
         graphed_ids.extend(it.id for it in ungraphed)
 
         return graphed_ids

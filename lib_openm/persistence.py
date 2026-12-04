@@ -134,9 +134,8 @@ def _dimension_to_dict(dim: Dimension) -> dict[str, Any]:
         "dim_type": dim.dim_type,
         "is_technical": dim.is_technical,
     }
-    override = getattr(dim, "_root_order_override", None)
-    if override:
-        result["root_order_override"] = dict(override)
+    # _root_order_override deprecated (ADR-003 D4): no longer written;
+    # ordering lives on graph node ORD + dim.items.
     return result
 
 
