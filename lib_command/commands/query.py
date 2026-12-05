@@ -283,6 +283,17 @@ def _cmd_query(
             raise ValueError("cell_rule query requires cube_id and addr parameters")
         return cmd_cell_rule(engine, cube_id, addr)
 
+    # `rule_coverage` is the engine-RPC name (zig parity); the webview calls it
+    # `view_rule_coverage` (its vocabulary layer — same payload either way).
+    if type == "rule_coverage" or type == "view_rule_coverage":
+        view_id = kwargs.get("view_id")
+        rule_id = kwargs.get("rule_id")
+        row_keys = kwargs.get("row_keys")
+        col_keys = kwargs.get("col_keys")
+        if not all(v is not None for v in [view_id, rule_id, row_keys, col_keys]):
+            raise ValueError("rule_coverage query requires view_id, rule_id, row_keys, col_keys parameters")
+        return cmd_rule_coverage(engine, view_id, rule_id, row_keys, col_keys)
+
     if type == "rule_detail":
         cube_id = kwargs.get("cube_id")
         addr = kwargs.get("addr")
@@ -1087,6 +1098,71 @@ def cmd_rule_detail(engine, cube_id: str, addr: tuple[str, ...]) -> dict:
         "cube_id": cube_id,
         "expression": rule.expression if rule else None,
     }
+
+
+def cmd_rule_coverage(
+    engine,
+    view_id: str,
+    rule_id: str,
+    row_keys: list[tuple[str, ...]],
+    col_keys: list[tuple[str, ...]],
+) -> dict:
+    """Per-cell coverage statuses for one rule over a (row_keys x col_keys)
+    rect — python parity with the zig `rule_coverage` RPC (plan-20261206).
+
+    Row-major, indexing exactly like cell_range's cells[i]. Closed enum:
+    "live" | "eclipsed" | "unreachable" | "masked" | "out".
+    """
+    view = engine.require_view_by_id(view_id)
+    cube = engine.require_cube_by_id(view.cube_id)
+    ws = getattr(engine, "workspace", None) or getattr(engine, "_ws", None)
+    sel = ws.rules.get(rule_id) if ws is not None else None
+    if sel is None:
+        raise ValueError(f"rule '{rule_id}' not found")
+    dimension_ids = list(cube.dimension_ids)
+    sel_mask = ws._effective_rule_mask(sel, dimension_ids, cube)
+
+    statuses: list[str] = []
+    for rk in row_keys:
+        for ck in col_keys:
+            addr = engine.addr_for_view_ids(view_id, row_key=rk, col_key=ck)
+            covered = (
+                sel_mask is not None
+                and len(sel_mask) == len(addr)
+                and all(m is None or m == a for m, a in zip(sel_mask, addr))
+            )
+            if not covered:
+                statuses.append("out")
+                continue
+            cell = engine.get_cell_value(view_id, {"kind": "ids", "row_key": rk, "col_key": ck})
+            explain = getattr(cell, "explain", None)
+            src = getattr(explain, "source", "empty")
+            if src == "override":
+                statuses.append("masked")
+                continue
+            winner = engine.find_rule(cube.id, tuple(addr), dimension_ids)
+            if winner is None:
+                statuses.append("unreachable")
+                continue
+            if getattr(winner, "id", None) != rule_id:
+                statuses.append("eclipsed")
+                continue
+            # The selected rule wins — can it reach a value here? Precedent
+            # failure surfaces as a #REF! cell value (CellError, or the
+            # string form) or explain.error — Year1-type boundaries; a rule
+            # that produces nothing is unreachable too. Other error codes are
+            # still computed by this rule → live.
+            val = getattr(cell, "value", None)
+            is_ref = (
+                (isinstance(val, CellError) and val.code == "#REF!")
+                or val == "#REF!"
+                or (src == "error" and getattr(explain, "error", None) == "#REF!")
+            )
+            if src == "empty" or is_ref:
+                statuses.append("unreachable")
+            else:
+                statuses.append("live")
+    return {"type": "rule_coverage", "statuses": statuses}
 
 
 def cmd_cube_rule_counts(engine, cube_id: str) -> dict:

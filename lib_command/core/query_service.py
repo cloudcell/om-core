@@ -61,6 +61,7 @@ QUERY_TYPE_TO_TOPIC: dict[str, str] = {
     # Rule domain
     "rule_detail": "query.rule.detail",
     "rule_target_resolve": "query.rule.target_resolve",
+    "rule_coverage": "query.rule.coverage",
     # UDF domain
     "udf_list": "query.udf.list",
     "udf_detail": "query.udf.detail",
