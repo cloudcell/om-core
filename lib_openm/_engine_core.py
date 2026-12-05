@@ -2943,6 +2943,19 @@ class _EngineCore:
         _add_entries(_sorted_entries(fallback_dependents))
         _add_entries(graph_dependents)
 
+        # A cell holding a user override doesn't run its rule — its dependency
+        # edges are dormant, not live flow. Drop it from dependents, mirroring
+        # the precedent side (an override's refs are never expanded).
+        merged = [
+            entry for entry in merged
+            if not (
+                isinstance(entry.get("cube_id"), str)
+                and isinstance(entry.get("addr"), (tuple, list))
+                and (dep_cube := self._ws.cubes.get(entry["cube_id"])) is not None
+                and dep_cube.is_user_override(tuple(entry["addr"]))
+            )
+        ]
+
         truncated = fallback_truncated or len(merged) >= max_results
         if _FLOW_TRACE_DEBUG:
             print(
