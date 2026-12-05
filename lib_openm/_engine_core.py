@@ -10,7 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Callable, Optional, Iterable
 
@@ -8850,14 +8850,45 @@ class _EngineCore:
             out.append(row)
         return out
 
-    def set_range(self, view_id: str, top: int, left: int, values: list[list[Any]]) -> None:
+    def set_range(self, view_id: str, top: int, left: int, values: list[list[Any]], grow: dict | None = None) -> None:
         """Set a rectangular range starting at (top,left).
 
-        This is a single undo step.
+        ``grow`` optionally appends new items to axis dims before the write:
+        ``{"row"|"col": {"dim_id": ..., "names": [...]}}`` — the client
+        resolves the target dim and supplies space-free names; creation and
+        write land in one CompositeAction so grow+write is a single undo
+        step (ue-plan-20261205-0930--01).
         """
 
         view = self.require_view_by_id(view_id)
         cube = self.require_cube_by_id(view.cube_id)
+
+        if grow:
+            axis_dims = {
+                "row": list(getattr(view, "row_dim_ids", None) or []),
+                "col": list(getattr(view, "col_dim_ids", None) or []),
+            }
+            grow_actions: list[Action] = []
+            for axis in ("row", "col"):
+                spec = grow.get(axis)
+                if not spec:
+                    continue
+                dim_id = spec.get("dim_id")
+                names = [str(n) for n in (spec.get("names") or [])]
+                if dim_id not in axis_dims[axis]:
+                    raise ValueError(f"set_range grow: dim '{dim_id}' is not on the {axis} axis")
+                if not names:
+                    continue
+                dim = self.require_dimension_by_id(dim_id)
+                existing = {it.name.strip().casefold() for it in dim.items}
+                for n in names:
+                    if n.strip().casefold() in existing:
+                        raise ValueError(f"set_range grow: duplicate item name '{n}' in dim '{dim_id}'")
+                grow_actions.append(_GrowDimensionItemsAction(engine=self, dim_id=dim_id, names=names))
+            if grow_actions:
+                grow_actions.append(_RangeWriteAction(engine=self, cube=cube, view_id=view_id, top=top, left=left, values=values))
+                self._undo.push_and_do(CompositeAction(grow_actions))
+                return
 
         actions: list[Action] = []
         for dr, row in enumerate(values):
@@ -9890,6 +9921,126 @@ class _CellEditAction(Action):
             self.cube.user_override_addrs.discard(self.addr)
         self.engine._cell_cache.clear()
         self.engine._on_cell_value_changed(self.cube.id, self.addr)
+
+
+@dataclass
+class _GrowDimensionItemsAction(Action):
+    """Append names as new items to a dimension — the set_range ``grow``
+    step. New items land at the end of ``dim.items`` (the ungraphed
+    outline tail), matching the paste-growth placement contract.
+
+    Undo removes exactly the created items through the canonical
+    deletion cascade — safe because cell writes in the same composite
+    revert first, so nothing outside this action references the items
+    when they are removed.
+    """
+
+    engine: "_EngineCore"
+    dim_id: str
+    names: list[str]
+    created_ids: list[str] = field(default_factory=list)
+    _items: list[Any] = field(default_factory=list)
+    description: str = "Add dimension items (paste growth)"
+
+    def do(self) -> None:
+        from lib_openm.model import OutlineNode
+
+        dim = self.engine.require_dimension_by_id(self.dim_id)
+        # Col-width remap bookkeeping — same as _add_dimension_item.
+        affected_views: list[tuple[str, list[tuple[str, ...]], dict[int, int]]] = []
+        for view in self.engine._ws.views.values():
+            if self.dim_id in view.col_dim_ids:
+                old_keys = self.engine.view_col_keys(view.id)
+                old_widths = dict(view.col_widths)
+                affected_views.append((view.id, old_keys, old_widths))
+
+        if not self._items:
+            for name in self.names:
+                item = dim.add_item(name)
+                self._items.append(item)
+                self.created_ids.append(item.id)
+        else:
+            # Redo after undo: re-attach the same items so cell writes in
+            # the same composite keep resolving the same item ids.
+            existing = {it.id for it in dim.items}
+            for item in self._items:
+                if item.id not in existing:
+                    dim.items.append(item)
+        for item in self._items:
+            for view in self.engine._ws.views.values():
+                if getattr(view, "row_outline", None) and getattr(view, "row_dim_ids", None):
+                    if view.row_dim_ids and view.row_dim_ids[0] == self.dim_id:
+                        if not any(getattr(n, "item_id", None) == item.id for n in view.row_outline):
+                            view.row_outline.append(OutlineNode(label=item.name, item_id=item.id, children=[]))
+
+        for view_id, old_keys, old_widths in affected_views:
+            self.engine._remap_view_col_widths(view_id, old_keys, old_widths)
+        for item in self._items:
+            self.engine._publish_event(EVENT_DIMENSION_ITEM_CREATED, {
+                "dim_id": self.dim_id,
+                "item_id": item.id,
+                "name": item.name,
+            })
+        self.engine._invalidate_slice_dependent_rules()
+
+    def undo(self) -> None:
+        if not self.created_ids:
+            return
+        self.engine.delete_dimension_items(self.dim_id, list(self.created_ids))
+
+
+@dataclass
+class _RangeWriteAction(Action):
+    """Write a rect of hardvalues with addresses resolved lazily at do()
+    time — required when a grow action in the same composite creates the
+    target items first (rc resolution sees the post-growth axes).
+    Semantics identical to _CellEditAction per cell.
+    """
+
+    engine: "_EngineCore"
+    cube: Cube
+    view_id: str
+    top: int
+    left: int
+    values: list[list[Any]]
+    changes: list[tuple[tuple[str, ...], Any, Any]] | None = None
+    description: str = "Set range values"
+
+    def do(self) -> None:
+        if self.changes is None:
+            row_keys = self.engine.view_row_keys(self.view_id)
+            col_keys = self.engine.view_col_keys(self.view_id)
+            self.changes = []
+            for dr, row in enumerate(self.values):
+                for dc, v in enumerate(row):
+                    r, c = self.top + dr, self.left + dc
+                    if r >= len(row_keys) or c >= len(col_keys):
+                        continue
+                    addr = self.engine._addr_for_view_ids(
+                        self.view_id, row_key=row_keys[r], col_key=col_keys[c]
+                    )
+                    prev = self.cube.get(addr)
+                    if prev == v:
+                        continue
+                    self.changes.append((addr, prev, v))
+        for addr, _before, after in self.changes:
+            self.cube.set(addr, after)
+            if after is not None:
+                self.cube.user_override_addrs.add(addr)
+            else:
+                self.cube.user_override_addrs.discard(addr)
+            self.engine._cell_cache.clear()
+            self.engine._on_cell_value_changed(self.cube.id, addr)
+
+    def undo(self) -> None:
+        for addr, before, _after in self.changes or []:
+            self.cube.set(addr, before)
+            if before is not None:
+                self.cube.user_override_addrs.add(addr)
+            else:
+                self.cube.user_override_addrs.discard(addr)
+            self.engine._cell_cache.clear()
+            self.engine._on_cell_value_changed(self.cube.id, addr)
 
 
 @dataclass(frozen=True)

@@ -205,10 +205,13 @@ def cmd_set_range_values(
     top: int,
     left: int,
     values: list[list[Any]],
+    grow: dict | None = None,
 ) -> dict:
     """Set a rectangular range of cell values.
 
-    Maps to engine.set_range(view_id, top, left, values).
+    Maps to engine.set_range(view_id, top, left, values, grow).
+    ``grow`` = {"row"|"col": {"dim_id": ..., "names": [...]}} — appends
+    the named items to the axis dim inside the same undo step.
     """
     if not view_id:
         raise ValueError("view_id is required")
@@ -219,7 +222,7 @@ def cmd_set_range_values(
     if left < 0:
         raise ValueError("left must be non-negative")
 
-    ctx.engine.set_range(view_id, top, left, values)
+    ctx.engine.set_range(view_id, top, left, values, grow=grow)
     total = sum(len(row) for row in values)
     return {"affected": total, "property": "range", "view_id": view_id}
 
