@@ -1571,3 +1571,8 @@ observed_at_utc,window,rank,referrer,visits_14d,unique_visitors_14d
 2026-12-10T23:01:38Z,rolling_14d,3,linkedin.com,3,1
 2026-12-10T23:01:38Z,rolling_14d,4,cloudcell.nz,2,1
 2026-12-10T23:01:38Z,rolling_14d,5,t.co,2,1
+2026-12-11T15:20:25Z,rolling_14d,1,github.com,7,3
+2026-12-11T15:20:25Z,rolling_14d,2,Google,4,4
+2026-12-11T15:20:25Z,rolling_14d,3,linkedin.com,3,1
+2026-12-11T15:20:25Z,rolling_14d,4,cloudcell.nz,2,1
+2026-12-11T15:20:25Z,rolling_14d,5,t.co,2,1
