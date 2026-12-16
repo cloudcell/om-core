@@ -146,6 +146,26 @@ if [ "$1" = "--remote-monolith" ]; then
     shift
 fi
 
+if [ "$1" = "--remote-ts" ]; then
+    # Launch with the TypeScript embedded runtime (ts_runtime wasm engine
+    # served over the framed-RPC socket). Same remote-eval contract as
+    # --remote-monolith, but server_bin points at om-runtime-ts
+    # dist/tsEngineServer.cjs.
+    TSR_DIR="${OM_TS_RUNTIME_DIR:-$SCRIPT_DIR/../om-runtime-ts}"
+    TS_SERVER_BIN="${OM_TS_ENGINE_SERVER:-$TSR_DIR/dist/tsEngineServer.cjs}"
+    if [ ! -f "$TS_SERVER_BIN" ]; then
+        echo "TS engine server not found: $TS_SERVER_BIN"
+        echo "Build it with: (cd om-runtime-ts && npm install && npm run build)"
+        exit 1
+    fi
+    chmod +x "$TS_SERVER_BIN" 2>/dev/null || true
+    export OMENGINE_MODE=remote
+    export OM_ENGINE_SERVER_BIN="$TS_SERVER_BIN"
+    export OM_ENGINE_ENDPOINT="${OM_ENGINE_ENDPOINT:-unix:///tmp/om-ts-engine.sock}"
+    echo "TypeScript embedded engine enabled (server_bin=$TS_SERVER_BIN)"
+    shift
+fi
+
 if [ "$1" = "--runtime" ]; then
     # Standalone runtime host (no clients)
     echo "Starting OM runtime host..."

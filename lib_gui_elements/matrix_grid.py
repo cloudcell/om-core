@@ -934,6 +934,15 @@ class MatrixGrid(QtWidgets.QAbstractScrollArea):
             data = self._session.query("selection_current")
             if not data or data.get("type") != "selection_current":
                 return
+            # Session selection is global to the session, not per-view — only
+            # apply it to this grid when it belongs to this view, the same
+            # guard _on_session_event applies to event payloads. Otherwise a
+            # stale selection written for another view (or left behind by a
+            # failed set_selection write) is restored here as phantom
+            # shading.
+            data_view_id = data.get("active_view_id")
+            if data_view_id is not None and self._view_id is not None and data_view_id != self._view_id:
+                return
             cursor = data.get("cursor", (0, 0))
             anchor = data.get("anchor", (0, 0))
             mode = data.get("mode", "cell")
@@ -5755,6 +5764,9 @@ class MatrixGrid(QtWidgets.QAbstractScrollArea):
                 DEBUG_GUI and print(f"DEBUG SET CELL: line {__import__('inspect').currentframe().f_lineno} prev={self._sel_mode}"); self._sel_mode = "cell"
                 self._sel_indices.clear()
                 self._edit_mode = "navigation"
+                self.selection_changed.emit()
+                self.viewport().update()
+                self._write_selection_to_session()
                 return True
             self._send_editor_key_event(event)
             return True

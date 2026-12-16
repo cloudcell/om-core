@@ -30,6 +30,27 @@ from .tokenizer import _tokenise
 from .utils import CellError, RuleValidationError, _RULE_EVAL_DEBUG, _normalize_negative_zero
 
 
+def _dead_ref_source(resolver: Any, node: Any, addr: tuple[str, ...]) -> dict | None:
+    """Seal-site fill for CellError.source: ask the resolver which ref
+    component is dead (error-tracking MVP). Resolvers without the probe
+    (tests, remote engines) degrade to None → bare token."""
+    if resolver is None:
+        return None
+    if isinstance(node, _AstRef):
+        describe = getattr(resolver, "describe_dead_ref", None)
+        if describe is not None:
+            return describe(node.dim_name, node.item_name,
+                            getattr(node, "cube_name", None), addr,
+                            getattr(node, "pos", -1))
+    elif hasattr(node, "pairs"):
+        describe = getattr(resolver, "describe_dead_pairs", None)
+        if describe is not None:
+            return describe(list(node.pairs), getattr(node, "cube_name", None), addr,
+                            getattr(node, "pos", -1))
+    return None
+
+
+
 class RuleEvaluator:
     """Evaluate rule body expressions.  Pure literals work with no resolver."""
 
@@ -378,6 +399,11 @@ class RuleEvaluator:
             # Propagate CellError values
             if self._is_error(v):
                 return v
+            if node.op == "+":
+                # Prefix + is numeric like binary + (zig parity): text -> #VALUE!
+                v = self._coerce_number(v)
+                if self._is_error(v):
+                    return v
             result = -v if node.op == "-" else v
             return self._normalize_ieee_special(_normalize_negative_zero(result))
 
@@ -425,6 +451,11 @@ class RuleEvaluator:
                 left_s = self._format_for_string(l)
                 right_s = self._format_for_string(r)
                 return left_s + right_s
+            # Ordered comparison on mixed text/number operands: #VALUE!,
+            # matching the zig engine (text<->text stays lexicographic).
+            if op in (">", "<", ">=", "<="):
+                if isinstance(l, str) != isinstance(r, str):
+                    return CellError("#VALUE!")
             if op == ">":  return 1.0 if l > r else 0.0
             if op == "<":  return 1.0 if l < r else 0.0
             if op == ">=": return 1.0 if l >= r else 0.0
@@ -455,7 +486,7 @@ class RuleEvaluator:
                 if isinstance(exc, RuleValidationError):
                     raise
                 # Reference points to a deleted or otherwise invalid object.
-                return CellError("#REF!")
+                return CellError("#REF!", source=_dead_ref_source(resolver, node, addr))
             if _RULE_EVAL_DEBUG:
                 print(f"DEBUG _eval _AstRef: result={result!r}")
             # Handle list result (e.g., from *.* wildcard)
@@ -480,7 +511,7 @@ class RuleEvaluator:
             except (KeyError, ValueError) as exc:
                 if isinstance(exc, RuleValidationError):
                     raise
-                return CellError("#REF!")
+                return CellError("#REF!", source=_dead_ref_source(resolver, node, addr))
             # Normalize IEEE special values in list results
             if isinstance(result, list):
                 return [self._normalize_ieee_special(v) for v in result]
@@ -506,7 +537,7 @@ class RuleEvaluator:
                 except (KeyError, ValueError) as exc:
                     if isinstance(exc, RuleValidationError):
                         raise
-                    return CellError("#REF!")
+                    return CellError("#REF!", source=_dead_ref_source(resolver, node, addr))
             raise ValueError("_AstDynamicMultiRef with only dynamic calls must be used inside SLICE/REF")
 
         if isinstance(node, _AstCtxRef):
@@ -518,6 +549,35 @@ class RuleEvaluator:
             return self._eval_call(node, resolver, addr, volatile_seq)
 
         raise ValueError(f"Unknown AST node {type(node)}")
+
+    def _ref_arg_raw_value(self, arg: Any, resolver: CubeResolver | None, addr: tuple[str, ...]) -> Any:
+        """Resolve a reference argument *without* numeric coercion.
+
+        ``resolve_*`` coerce numeric-looking text (``"123"`` → ``123.0``)
+        for arithmetic contexts, but aggregates must apply the ISO 26300-4
+        6.3.7 rule: a reference contributes Number/Error cells only — even
+        numeric-looking stored text is skipped (om-tools#215). Returns the
+        raw stored cell value, or ``None`` when raw resolution is
+        unavailable (callers then fall back to the coerced value).
+        """
+        if resolver is None:
+            return None
+        try:
+            if isinstance(arg, _AstCtxRef):
+                return resolver.resolve_ctx(arg.name, addr, coerce_num=False)
+            if isinstance(arg, _AstRef):
+                return resolver.resolve_ref(
+                    arg.dim_name, arg.item_name, addr,
+                    getattr(arg, "cube_name", None), coerce_num=False,
+                )
+            if isinstance(arg, _AstMultiRef):
+                return resolver.resolve_multi_ref(
+                    list(arg.pairs), addr,
+                    getattr(arg, "cube_name", None), coerce_num=False,
+                )
+        except (KeyError, ValueError, TypeError, AttributeError):
+            return None
+        return None
 
     def _call_signature(self, node: _AstCall) -> str:
         def _fmt(n: Any) -> str:
@@ -1234,8 +1294,19 @@ class RuleEvaluator:
             places = int(p)
         # ISO 26300 §6.17.5: "If X is halfway between the two nearest values,
         # the result shall round away from zero."
+        if places > 308:
+            # No f64 has digits at that scale — identity (om-tools#212/213;
+            # also avoids a giant-int 10**places allocation for huge places).
+            return float(v)
         factor = 10 ** places
+        if factor == 0:
+            # 10^|places| underflowed f64 — every finite v rounds to 0.
+            return 0.0
         scaled = v * factor
+        if not math.isfinite(scaled):
+            # v*factor overflowed f64: v is an integer-valued number far
+            # above the 10^-places grid spacing — already on the grid.
+            return float(v)
         if scaled >= 0:
             result = math.floor(scaled + 0.5) / factor
         else:
@@ -1508,8 +1579,18 @@ class RuleEvaluator:
             if self._is_error(p):
                 return p
             places = int(p)
+        if places > 308:
+            return float(v)
         factor = 10 ** places
+        if factor == 0:
+            # 10^|places| underflowed f64 — round-away-from-zero of nonzero
+            # v would be ±10^|places| (unrepresentable) → #RANGE!; 0 stays 0.
+            if v == 0:
+                return 0.0
+            return CellError("#RANGE!")
         scaled = v * factor
+        if not math.isfinite(scaled):
+            return float(v)
         if v >= 0:
             result = math.ceil(scaled) / factor
         else:
@@ -1533,8 +1614,15 @@ class RuleEvaluator:
             if self._is_error(p):
                 return p
             places = int(p)
+        if places > 308:
+            return float(v)
         factor = 10 ** places
+        if factor == 0:
+            # 10^|places| underflowed f64 — every finite v rounds to 0.
+            return 0.0
         scaled = v * factor
+        if not math.isfinite(scaled):
+            return float(v)
         if v >= 0:
             result = math.floor(scaled) / factor
         else:
@@ -1559,8 +1647,16 @@ class RuleEvaluator:
             places = int(p)
         else:
             places = 0
+        if places > 308:
+            return float(v)
         factor = 10 ** places
-        return self._normalize_ieee_special(float(int(v * factor)) / factor)
+        if factor == 0:
+            # 10^|places| underflowed f64 — every finite v truncates to 0.
+            return 0.0
+        scaled = v * factor
+        if not math.isfinite(scaled):
+            return float(v)
+        return self._normalize_ieee_special(float(int(scaled)) / factor)
 
     def _fn_floor(self, node: _AstCall, resolver: CubeResolver | None, addr: tuple[str, ...]) -> Any:
         self._require_argc(node, min_args=1, max_args=2)
@@ -2738,29 +2834,37 @@ class RuleEvaluator:
                 if isinstance(arg, _AstRef):
                     cube_name = getattr(arg, "cube_name", None)
                     extra_args = (fn,) if fn != "SUM" else ()
-                    result = self._with_seq_keyword_guard(
-                        resolver,
-                        getattr(arg, "allow_seq_keywords", False),
-                        agg_fn,
-                        [(arg.dim_name, arg.item_name)],
-                        addr,
-                        cube_name,
-                        *extra_args,
-                    )
+                    try:
+                        result = self._with_seq_keyword_guard(
+                            resolver,
+                            getattr(arg, "allow_seq_keywords", False),
+                            agg_fn,
+                            [(arg.dim_name, arg.item_name)],
+                            addr,
+                            cube_name,
+                            *extra_args,
+                        )
+                    except KeyError:
+                        # Poisoned/deleted ref components (cube, dim, item)
+                        # surface as #REF! — same mapping as the scalar path.
+                        return CellError("#REF!", source=_dead_ref_source(resolver, arg, addr))
                     if result is not NotImplemented:
                         return result
                 elif isinstance(arg, _AstMultiRef):
                     cube_name = getattr(arg, "cube_name", None)
                     extra_args = (fn,) if fn != "SUM" else ()
-                    result = self._with_seq_keyword_guard(
-                        resolver,
-                        getattr(arg, "allow_seq_keywords", False),
-                        agg_fn,
-                        list(arg.pairs),
-                        addr,
-                        cube_name,
-                        *extra_args,
-                    )
+                    try:
+                        result = self._with_seq_keyword_guard(
+                            resolver,
+                            getattr(arg, "allow_seq_keywords", False),
+                            agg_fn,
+                            list(arg.pairs),
+                            addr,
+                            cube_name,
+                            *extra_args,
+                        )
+                    except KeyError:
+                        return CellError("#REF!", source=_dead_ref_source(resolver, arg, addr))
                     if result is not NotImplemented:
                         return result
 
@@ -2865,9 +2969,13 @@ class RuleEvaluator:
             except (KeyError, ValueError, TypeError):
                 return None
 
-        for v in vals:
+        for arg, v in zip(node.args, vals):
             if v is None:
                 continue
+            # ISO 26300-4 §6.3.5/§6.3.7 provenance rule: values derived from
+            # reference arguments skip text silently; scalar arguments go
+            # through Conversion to Number — non-numeric text is #VALUE!.
+            is_ref_arg = isinstance(arg, (_AstRef, _AstMultiRef, _AstDynamicMultiRef, _AstCtxRef))
             if isinstance(v, list):
                 for inner in v:
                     if inner is not None:
@@ -2877,7 +2985,10 @@ class RuleEvaluator:
                             return inner
                         resolved = _resolve_address_value(inner) if isinstance(inner, str) else None
                         if resolved is not None:
-                            nums.append(resolved)
+                            try:
+                                nums.append(float(resolved))
+                            except (ValueError, TypeError):
+                                continue
                         else:
                             try:
                                 nums.append(float(inner))
@@ -2888,9 +2999,26 @@ class RuleEvaluator:
                 # Check for CellError values in scalar values
                 if self._is_error(v):
                     return v
+                if is_ref_arg:
+                    # ISO 26300-4 §6.3.7: ref-sourced text is skipped, including
+                    # numeric-looking text that resolve_* already coerced —
+                    # re-read the raw stored value to check its type.
+                    raw = self._ref_arg_raw_value(arg, resolver, addr)
+                    if isinstance(raw, str) and raw not in CellError._VALID_CODES:
+                        continue
                 resolved = _resolve_address_value(v) if isinstance(v, str) else None
                 if resolved is not None:
-                    nums.append(resolved)
+                    try:
+                        nums.append(float(resolved))
+                    except (ValueError, TypeError):
+                        continue
+                elif isinstance(v, str):
+                    if is_ref_arg:
+                        continue
+                    try:
+                        nums.append(float(v.strip()))
+                    except (ValueError, TypeError):
+                        return CellError("#VALUE!")
                 else:
                     try:
                         nums.append(float(v))
@@ -3055,15 +3183,20 @@ class RuleEvaluator:
             agg_fn = getattr(resolver, "aggregate_over_ref", None)
             if agg_fn is not None:
                 cube_name = getattr(range_arg, "cube_name", None)
-                result = self._with_seq_keyword_guard(
-                    resolver,
-                    getattr(range_arg, "allow_seq_keywords", False),
-                    agg_fn,
-                    [(range_arg.dim_name, range_arg.item_name)],
-                    addr,
-                    cube_name,
-                    "COUNTA_VALUES",  # Special flag to get values, not count
-                )
+                try:
+                    result = self._with_seq_keyword_guard(
+                        resolver,
+                        getattr(range_arg, "allow_seq_keywords", False),
+                        agg_fn,
+                        [(range_arg.dim_name, range_arg.item_name)],
+                        addr,
+                        cube_name,
+                        "COUNTA_VALUES",  # Special flag to get values, not count
+                    )
+                except KeyError:
+                    # Dead component (deleted cube/dim/item, #REF! marker) —
+                    # same contract as the scalar ref path.
+                    return CellError("#REF!", source=_dead_ref_source(resolver, range_arg, addr))
                 if isinstance(result, list):
                     return result
                 if isinstance(result, float):

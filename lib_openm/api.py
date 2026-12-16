@@ -130,6 +130,9 @@ class Engine:
     def addr_to_cell_ref(self, *args, **kwargs):
         return self._core.addr_to_cell_ref(*args, **kwargs)
 
+    def analyze_attach_impact(self, *args, **kwargs):
+        return self._core.analyze_attach_impact(*args, **kwargs)
+
     def analyze_detach_dimension_from_cube(self, *args, **kwargs):
         return self._core.analyze_detach_dimension_from_cube(*args, **kwargs)
 
@@ -224,6 +227,9 @@ class Engine:
 
     def detach_dimension_from_cube(self, *args, **kwargs):
         return self._core.detach_dimension_from_cube(*args, **kwargs)
+
+    def diagnostics_unresolved_refs(self, *args, **kwargs):
+        return self._core.diagnostics_unresolved_refs(*args, **kwargs)
 
     def dimension_outline_for_dim(self, *args, **kwargs):
         return self._core.dimension_outline_for_dim(*args, **kwargs)
@@ -327,6 +333,9 @@ class Engine:
 
     def rename_cube(self, *args, **kwargs):
         return self._core.rename_cube(*args, **kwargs)
+
+    def repair_unresolved_refs(self, *args, **kwargs):
+        return self._core.repair_unresolved_refs(*args, **kwargs)
 
     def rename_dimension(self, *args, **kwargs):
         return self._core.rename_dimension(*args, **kwargs)

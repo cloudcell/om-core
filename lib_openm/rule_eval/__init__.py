@@ -8,7 +8,13 @@ from __future__ import annotations
 import random  # Re-export for backward compatibility (tests patch this)
 
 # Data models
-from .models import Rule
+from .models import (
+    Rule,
+    MASK_SELECTOR_DET,
+    MASK_SELECTOR_AGG,
+    MASK_SELECTOR_TOKENS,
+    is_selector_token,
+)
 
 # Errors
 from lib_contracts.types import RuleValidationError

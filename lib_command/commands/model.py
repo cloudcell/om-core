@@ -288,15 +288,19 @@ def cmd_delete(ctx, target: str) -> dict:
         raise ValueError("No engine or workspace available")
 
     if target_type == "dimension":
-        if target_id in ws.dimensions:
-            del ws.dimensions[target_id]
+        # Delegate to the engine — it detaches the dim from every cube
+        # (raw `del` leaves a dangling dim_id in cube.dimension_ids that
+        # fails every later snapshot rebuild).
+        if engine.delete_dimension(target_id):
             ctx.status(f"Deleted dimension: {target_id}")
         else:
             raise ValueError(f"Dimension not found: {target_id}")
 
     elif target_type == "cube":
-        if target_id in ws.cubes:
-            del ws.cubes[target_id]
+        # engine.delete_cube also removes the cube's rules, views and
+        # dep-graph nodes — raw `del` orphans them (require_cube_by_id
+        # crashes on the dead cube_id).
+        if engine.delete_cube(target_id):
             ctx.status(f"Deleted cube: {target_id}")
         else:
             raise ValueError(f"Cube not found: {target_id}")
@@ -305,19 +309,21 @@ def cmd_delete(ctx, target: str) -> dict:
         # Parse Dim.Item format
         if "." in target_id:
             dim_id, item_id = target_id.split(".", 1)
-            dim = ws.dimensions.get(dim_id)
-            if dim:
-                # Remove item from dimension
-                dim.items = [i for i in dim.items if i.id != item_id]
-                ctx.status(f"Deleted item: {item_id} from {dim_id}")
-            else:
+            if dim_id not in ws.dimensions:
                 raise ValueError(f"Dimension not found: {dim_id}")
+            # engine.delete_dimension_items enforces the R11 last-item
+            # guard and cleans cell/rule refs — raw dim.items filtering
+            # leaves dangling references.
+            engine.delete_dimension_items(dim_id, [item_id])
+            ctx.status(f"Deleted item: {item_id} from {dim_id}")
         else:
             raise ValueError("Item must be specified as Dim.Item")
 
     elif target_type == "view":
         if target_id in ws.views:
             del ws.views[target_id]
+            if getattr(ws, "saved_default_view_id", None) == target_id:
+                ws.saved_default_view_id = None
             ctx.status(f"Deleted view: {target_id}")
         else:
             raise ValueError(f"View not found: {target_id}")
@@ -359,9 +365,20 @@ def cmd_delete_dimension_items(ctx, dim_id: str, item_ids: list[str]) -> dict:
         dim = ws.dimensions.get(dim_id)
         if not dim:
             raise ValueError(f"Dimension not found: {dim_id}")
+        # Invariant R11: deleting every item of a cube-attached
+        # dimension is rejected — the cube would gain a
+        # zero-cardinality address space.
+        valid_ids = {it.id for it in dim.items}
+        if len(valid_ids.intersection(item_ids)) >= len(dim.items):
+            attached = any(
+                dim_id in c.dimension_ids for c in ws.cubes.values())
+            if attached:
+                raise ValueError(
+                    f"Cannot delete all items of dimension '{dim.name}' — "
+                    "it is used by a cube (add an item or detach first)")
         deleted = []
         for item_id in item_ids:
-            dim.items = [it for it in dim.items if it.id != item_id]
+            dim.items = [i for i in dim.items if i.id != item_id]
             deleted.append(item_id)
         ctx.status(f"Deleted {len(deleted)} items from dimension {dim_id}")
         publish_domain_event(

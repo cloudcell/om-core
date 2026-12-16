@@ -24,6 +24,7 @@ class _Tok:
     kind: str
     value: Any
     is_bracketed: bool = False
+    pos: int = -1
 
 
 _CUBE_WILDCARD_REF = re.compile(
@@ -162,20 +163,21 @@ _TOKEN_RE = re.compile(
     | (?P<STR>    "([^"\\]|\\.)*" | '([^'\\]|\\.)*' )
     | (?P<ANCHOR> \$ )                                              # $ anchor prefix
     | (?P<REF>
-          (?:[A-Za-z_%][A-Za-z0-9_\s%]*|\*)::\[(?:\$<[^>]*>|[^\[\]]|\[[^\[\]]*\])+\]   # Cube-qualified or wildcard cube ref
+          (?:[A-Za-z_%][A-Za-z0-9_\s%]*|\*|\#REF!)::\[(?:\$<[^>]*>|[^\[\]]|\[[^\[\]]*\])+\]   # Cube-qualified or wildcard cube ref
         | \[(?:\$<[^>]*>|[^\[\]]|\[[^\[\]]*\])+\]                    # [Dim.Item] or multi-ref, allowing inner Dim[Item]
-        | (?:[A-Za-z_%][A-Za-z0-9_\s%]*|\*)\[(?:\$<[^>]*>|[^\[\]]|\[[^\[\]]*\])+\]     # Dim[Item] sugar
-            (?:\s*:\s*(?:[A-Za-z_%][A-Za-z0-9_\s%]*|\*)
+        | (?:[A-Za-z_%][A-Za-z0-9_\s%]*|\*|\#REF!)\[(?:\$<[^>]*>|[^\[\]]|\[[^\[\]]*\])+\]     # Dim[Item] sugar
+            (?:\s*:\s*(?:[A-Za-z_%][A-Za-z0-9_\s%]*|\*|\#REF!)
                 (?:\[(?:\$<[^>]*>|[^\[\]]|\[[^\[\]]*\])+\]
-                |[:.][^+\-*/^(),%<>!=$]*)
+                |[:.](?:\#REF!|[^+\-*/^(),%<>!=$])*)
             )*
-        | (?:[A-Za-z_%][A-Za-z0-9_\s%]*|\*|@)(?:::+|[:.])                    # Improv-style unbracketed ref prefix (incl. @ dim)
-          [^+\-*/^(),%<>!=$]*                                            # item name (exclude comma so IF arg commas stay top-level)
+        | (?:[A-Za-z_%][A-Za-z0-9_\s%]*|\*|@|\#REF!)(?:::+|[:.])              # Improv-style unbracketed ref prefix (incl. @ dim)
+          [%]?(?:\#REF!|[^+\-*/^(),.%<>!=$]|\.(?!%))*(?:\.%(?:[^+\-*/^(),.%<>!=$]|\.(?!%))*)*  # item name: % allowed at start or after a dot (selectors); a mid-name % still ends the ref for modulo
           (?:\$<[^>]+>)?                                                 # optional dynamic-bound suffix $<...> (may contain commas and ']')
-          (?:\s*:\s*(?:[A-Za-z_%][A-Za-z0-9_\s%]*|\*|@)
+          (?:\s*:\s*(?:[A-Za-z_%][A-Za-z0-9_\s%]*|\*|@|\#REF!)
                 (?:\[(?:\$<[^>]*>|[^\[\]]|\[[^\[\]]*\])+\]
-                |[:.][^+\-*/^(),%<>!=$]*)
+                |[:.](?:[%]?(?:\#REF!|[^+\-*/^(),.%<>!=$]|\.(?!%))*(?:\.%(?:[^+\-*/^(),.%<>!=$]|\.(?!%))*)*))
             )*
+        | \#REF!                                                        # bare dead-ref literal (=#REF!)
       )
     | (?P<NAME>   [A-Za-z_%][A-Za-z0-9_\s%]* )
     | (?P<OP>     \*\* | <> | <= | >= | == | != | = | [+\-*/^(),%<>!&|] )
@@ -212,6 +214,7 @@ def _tokenise(expr: str) -> list[_Tok]:
             raise SyntaxError(f"Unexpected character {expr[pos]!r} at pos {pos}")
         kind = m.lastgroup
         val = m.group()
+        tok_start = m.start()
         pos = m.end()
         if kind == "WS":
             continue
@@ -241,9 +244,15 @@ def _tokenise(expr: str) -> list[_Tok]:
             is_bracketed = "[" in val
             # Strip outer brackets from the value to normalize
             inner = val[1:-1] if val.startswith("[") and val.endswith("]") else val
-            toks.append(_Tok(_TT_REF, inner, is_bracketed=is_bracketed))
+            toks.append(_Tok(_TT_REF, inner, is_bracketed=is_bracketed, pos=tok_start))
         elif kind == "NAME":
-            toks.append(_Tok(_TT_NAME, val))
+            # The NAME class includes \s (multi-word names like "Unit
+            # Price") so a match may swallow trailing whitespace —
+            # "TRUE + 0" → NAME "TRUE ", which misses the TRUE/FALSE
+            # literal check and function dispatch (om-tools#216).
+            # Leading space is impossible (first char class excludes
+            # it); internal spaces are preserved.
+            toks.append(_Tok(_TT_NAME, val.rstrip()))
         elif kind == "ANCHOR":
             toks.append(_Tok(_TT_ANCHOR, val))
         elif kind == "OP":

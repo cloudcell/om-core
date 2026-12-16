@@ -38,40 +38,29 @@ def _item_id(dim, name: str) -> str | None:
 
 
 def _has_graph_data(dim_id: str, ws: "Workspace") -> bool:
-    """Return True if %RECNOD contains nodes AND %RECEDG contains edges for this dimension."""
+    """Return True if %RECNOD contains any node for this dimension.
+
+    Nodes alone are sufficient: a dimension reduced to orphan ITEM_REF
+    roots (all edges deleted) still carries ordering authority via
+    ``root_ord`` (ADR-003 D4) — the same semantics zig's
+    ``hasGraphData`` implements. Requiring edges caused ``dim.items``
+    and the outline-driven effective order to diverge after reorders.
+    """
     recnodadr = _dim_by_name(ws, "%RECNODADR")
     recnodfld = _dim_by_name(ws, "%RECNODFLD")
     recnod = _cube_by_name(ws, "%RECNOD")
-    recedgadr = _dim_by_name(ws, "%RECEDGADR")
-    recedgfld = _dim_by_name(ws, "%RECEDGFLD")
-    recedg = _cube_by_name(ws, "%RECEDG")
 
-    if any(x is None for x in (recnodadr, recnodfld, recnod, recedgadr, recedgfld, recedg)):
+    if any(x is None for x in (recnodadr, recnodfld, recnod)):
         return False
 
     dim_fld_id = _item_id(recnodfld, "DIM")
     if dim_fld_id is None:
         return False
 
-    has_nodes = False
     for adr_item in recnodadr.items:
         if adr_item.name == "NUL":
             continue
         if recnod.get((CHANNEL_TO_AT_ID["value"], adr_item.id, dim_fld_id)) == dim_id:
-            has_nodes = True
-            break
-
-    if not has_nodes:
-        return False
-
-    edge_dim_fld_id = _item_id(recedgfld, "DIM")
-    if edge_dim_fld_id is None:
-        return False
-
-    for edge_adr in recedgadr.items:
-        if edge_adr.name == "NUL":
-            continue
-        if recedg.get((CHANNEL_TO_AT_ID["value"], edge_adr.id, edge_dim_fld_id)) == dim_id:
             return True
     return False
 
@@ -630,6 +619,48 @@ def get_group_items(dim_id: str, group_node_id: str, ws: "Workspace") -> list[st
         item_ref = recnod.get((CHANNEL_TO_AT_ID["value"], src_adr_id, ref_id))
         if item_ref is not None:
             item_ids.append(item_ref)
+
+    return item_ids
+
+
+def get_aggregate_item_ids(dim_id: str, ws: "Workspace") -> set[str]:
+    """Return item IDs classified as aggregates on this dimension.
+
+    Classification is structural (plan-20261211-0930--01 D5): an item is an
+    aggregate iff its ITEM_REF node is the source of an AGGREG_OF edge. Items
+    with no display edge (root orphans) are detail; if a graph ever holds
+    both MEMBER_OF and AGGREG_OF for one item, AGGREG_OF wins.
+    """
+    recedgadr = _dim_by_name(ws, "%RECEDGADR")
+    recedgfld = _dim_by_name(ws, "%RECEDGFLD")
+    recedg = _cube_by_name(ws, "%RECEDG")
+    recnodadr = _dim_by_name(ws, "%RECNODADR")
+    recnodfld = _dim_by_name(ws, "%RECNODFLD")
+    recnod = _cube_by_name(ws, "%RECNOD")
+
+    if any(x is None for x in (recedgadr, recedgfld, recedg, recnodadr, recnodfld, recnod)):
+        return set()
+
+    edge_knd_id = _item_id(recedgfld, "KND")
+    edge_src_id = _item_id(recedgfld, "SRC")
+    edge_dim_id = _item_id(recedgfld, "DIM")
+    ref_id = _item_id(recnodfld, "REF")
+
+    item_ids: set[str] = set()
+    for edge_adr in recedgadr.items:
+        if edge_adr.name == "NUL":
+            continue
+        if recedg.get((CHANNEL_TO_AT_ID["value"], edge_adr.id, edge_dim_id)) != dim_id:
+            continue
+        if recedg.get((CHANNEL_TO_AT_ID["value"], edge_adr.id, edge_knd_id)) != "AGGREG_OF":
+            continue
+        src = recedg.get((CHANNEL_TO_AT_ID["value"], edge_adr.id, edge_src_id))
+        src_adr_id = _item_id(recnodadr, src)
+        if src_adr_id is None:
+            continue
+        item_ref = recnod.get((CHANNEL_TO_AT_ID["value"], src_adr_id, ref_id))
+        if item_ref is not None:
+            item_ids.add(item_ref)
 
     return item_ids
 

@@ -79,7 +79,10 @@ class _Parser:
             return _AstUnOp("-", self._unary())  # Support double negation: --5
         if self._cur().kind == _TT_OP and self._cur().value == "+":
             self._eat()
-            return self._unary()  # Support double positive: ++5
+            # Prefix + is a numeric operator (zig parity): evaluating it on
+            # text yields #VALUE!, so it must reach the evaluator rather
+            # than being folded away here (om-tools#214).
+            return _AstUnOp("+", self._unary())
         return self._atom()
 
     def _atom(self) -> Any:
@@ -172,10 +175,10 @@ class _Parser:
             allow_seq_keywords = allow_seq_keywords and saw_seq_keyword
 
             if len(pairs) == 1 and not has_dynamic:
-                return _AstRef(pairs[0][0], pairs[0][1], cube_name, allow_seq_keywords)
+                return _AstRef(pairs[0][0], pairs[0][1], cube_name, allow_seq_keywords, pos=t.pos)
             if has_dynamic:
-                return _AstDynamicMultiRef(pairs, dynamic_calls, cube_name)
-            return _AstMultiRef(pairs, cube_name, allow_seq_keywords)
+                return _AstDynamicMultiRef(pairs, dynamic_calls, cube_name, pos=t.pos)
+            return _AstMultiRef(pairs, cube_name, allow_seq_keywords, pos=t.pos)
 
         if t.kind == _TT_NAME:
             name_upper = t.value.upper()

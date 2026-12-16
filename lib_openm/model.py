@@ -6,7 +6,7 @@ import random
 import string
 from typing import Any
 
-from lib_openm.rule_eval import Rule
+from lib_openm.rule_eval import Rule, MASK_SELECTOR_TOKENS, is_selector_token
 from lib_utils.ids import new_id
 
 # Debug flag for rule matching
@@ -443,6 +443,14 @@ class Workspace:
     # File-level saved default view ID (loaded at open, persisted at save).
     saved_default_view_id: str | None = None
 
+    # Tombstone ledger — deleted/unresolvable-component identity for bare
+    # `#REF!` markers in rule text. Records:
+    #   {id, component_kind, component_name, detail, sites: [[rule_id,
+    #   marker_byte_pos]]}
+    # Persisted as the tombstones.json .omz member (never inside model.json);
+    # installed via load_tombstones / read via serialize_tombstones.
+    tombstones: list[dict] = field(default_factory=list)
+
     # ── graph lookup indexes ──
     # In-memory index for fast ITEM_REF node resolution.
     # Key: (dim_id, item_id) -> node_id.  Rebuild on load; update on mutation.
@@ -834,16 +842,64 @@ class Workspace:
                         return r
         return None
 
+    def selector_item_ids(self, dim_id: str, token: str) -> list[str]:
+        """Resolve a %DET/%AGG selector token to item ids in dim order.
+
+        ``token`` must already be a canonical MASK_SELECTOR_TOKENS member
+        (any case). Classification is structural: aggregates are items whose
+        ITEM_REF node is the source of an AGGREG_OF edge; everything else —
+        including orphaned/unplaced items — is detail (D5). Returns an empty
+        list for unknown dims or non-selector tokens.
+        """
+        sel = token.strip().upper()
+        if sel not in MASK_SELECTOR_TOKENS:
+            return []
+        dim = self.dimensions.get(dim_id)
+        if dim is None:
+            return []
+        from lib_openm.outline_graph_bridge import get_aggregate_item_ids
+        agg_ids = get_aggregate_item_ids(dim_id, self)
+        if sel == "%AGG":
+            return [it.id for it in dim.items if it.id in agg_ids]
+        return [it.id for it in dim.items if it.id not in agg_ids]
+
+    def _mask_slot_matches(
+        self,
+        dim_id: str,
+        mask_item: str | None,
+        addr_item: str,
+        sel_cache: dict[tuple[str, str], frozenset[str]],
+    ) -> bool:
+        """Match one mask slot against an address component.
+
+        ``None`` is a wildcard; ``%DET``/``%AGG`` sentinels resolve against
+        current classification (cached per call); anything else is a plain
+        item id compared for equality.
+        """
+        if mask_item is None:
+            return True
+        if is_selector_token(mask_item):
+            key = (dim_id, mask_item.strip().upper())
+            ids = sel_cache.get(key)
+            if ids is None:
+                ids = frozenset(self.selector_item_ids(*key))
+                sel_cache[key] = ids
+            return addr_item in ids
+        return addr_item == mask_item
+
     def is_anchored_rule(self, rule: Rule) -> bool:
         """Check if a rule is "anchored" (targets exactly one cell).
 
         An anchored rule has a full mask with no wildcards (no None values),
         meaning it applies to exactly one address. This is inferred from the
-        mask state, not stored separately.
+        mask state, not stored separately. Selector sentinels never make a
+        rule anchored — they select a set of cells, not one cell.
         """
         if rule.addr_mask is None:
             return False
-        return None not in rule.addr_mask
+        return all(
+            m is not None and not is_selector_token(m) for m in rule.addr_mask
+        )
 
     def upsert_rule(
         self,
@@ -914,6 +970,7 @@ class Workspace:
         if addr_mask is not None:
             # Find and clear all matching addresses in the cube
             addrs_to_clear = []
+            sel_cache: dict[tuple[str, str], frozenset[str]] = {}
             for addr in list(cube.data.keys()):
                 if len(addr) != len(addr_mask):
                     continue
@@ -922,7 +979,9 @@ class Workspace:
                     continue
                 matches = True
                 for i, mask_item in enumerate(addr_mask):
-                    if mask_item is not None and addr[i] != mask_item:
+                    if mask_item is not None and not self._mask_slot_matches(
+                        cube.dimension_ids[i], mask_item, addr[i], sel_cache
+                    ):
                         matches = False
                         break
                 if matches:
@@ -937,6 +996,8 @@ class Workspace:
         if rule_id not in self.rules:
             return False
         rule = self.rules[rule_id]
+        from lib_openm import tombstones as _tombstones
+        _tombstones.drop_rule_sites(self, rule_id)
 
         # Clear cached values at addresses matching this rule's mask.
         # This prevents stale calculated values from remaining after the rule is removed.
@@ -944,6 +1005,7 @@ class Workspace:
         cube = self.cubes.get(rule.cube_id)
         if cube is not None and rule.addr_mask is not None:
             addrs_to_clear = []
+            sel_cache: dict[tuple[str, str], frozenset[str]] = {}
             for addr in list(cube.data.keys()):
                 if len(addr) != len(rule.addr_mask):
                     continue
@@ -952,7 +1014,9 @@ class Workspace:
                     continue
                 matches = True
                 for i, mask_item in enumerate(rule.addr_mask):
-                    if mask_item is not None and addr[i] != mask_item:
+                    if mask_item is not None and not self._mask_slot_matches(
+                        cube.dimension_ids[i], mask_item, addr[i], sel_cache
+                    ):
                         matches = False
                         break
                 if matches:
@@ -1065,6 +1129,22 @@ class Workspace:
             if dim_name == "*" and item_name == "*":
                 continue
 
+            # Dimension item selectors (%DET/%AGG): restore the sentinel so
+            # the rebuilt mask stays live against classification changes.
+            if item_name.strip().startswith("%"):
+                if is_selector_token(item_name):
+                    # Find dimension by name for the slot (same lookup as below).
+                    dim = next(
+                        (d for d in self.dimensions.values() if d.name.lower() == dim_name.lower()),
+                        None,
+                    )
+                    if dim is None or dim.id not in cube.dimension_ids:
+                        return None
+                    slot = cube.dimension_ids.index(dim.id)
+                    mask[slot] = item_name.strip().upper()
+                    continue
+                return None
+
             # Find dimension by name
             dim = next(
                 (d for d in self.dimensions.values() if d.name.lower() == dim_name.lower()),
@@ -1107,7 +1187,81 @@ class Workspace:
 
         return tuple(mask)
 
-    def find_rule(self, cube_id: str, addr: tuple[str, ...], dimension_ids: list[str]) -> Rule | None:
+    def prepare_rule_masks(
+        self, cube_id: str, dimension_ids: list[str]
+    ) -> list[tuple["Rule", tuple, int]]:
+        """Precompute a per-rule match plan for batch coverage checks.
+
+        Returns ``[(rule, plan, specificity)]`` where ``plan`` is aligned to
+        ``dimension_ids`` and each slot is ``None`` (wildcard), a plain
+        ``str`` (literal item equality), or a ``frozenset`` (resolved
+        %DET/%AGG selector). Effective masks depend only on
+        (rule, dimension_ids, cube) and selector resolution only on
+        (dim_id, sentinel) — both stable for the duration of one batch.
+        Pass the result as ``find_rule(..., _prepared=...)``.
+        """
+        cube = self.cubes.get(cube_id)
+        prepared: list[tuple[Rule, tuple, int]] = []
+        for rid in self._cube_ordered_rule_ids(cube_id):
+            r = self.rules[rid]
+            mask = self._effective_rule_mask(r, dimension_ids, cube)
+            if mask is None:
+                continue
+            plan: list = []
+            for i, item_id in enumerate(mask):
+                if item_id is None:
+                    plan.append(None)
+                elif is_selector_token(item_id):
+                    plan.append(
+                        frozenset(
+                            self.selector_item_ids(
+                                dimension_ids[i], item_id.strip().upper()
+                            )
+                        )
+                    )
+                else:
+                    plan.append(item_id)
+            prepared.append((r, tuple(plan), sum(1 for x in mask if x is not None)))
+        return prepared
+
+    def has_covering_rule(
+        self,
+        cube_id: str,
+        addr: tuple[str, ...],
+        dimension_ids: list[str],
+        _prepared: list[tuple["Rule", tuple, int]] | None = None,
+    ) -> bool:
+        """True if any rule covers ``addr`` — unlike :meth:`find_rule`, exits on
+        the first applicable rule (no best-specificity scan)."""
+        if "@" in dimension_ids and len(addr) < len(dimension_ids):
+            addr = (CHANNEL_TO_AT_ID["value"], *addr)
+        prepared = (
+            _prepared
+            if _prepared is not None
+            else self.prepare_rule_masks(cube_id, dimension_ids)
+        )
+        n = len(addr)
+        for _r, plan, _spec in prepared:
+            if len(plan) == n:
+                for i, slot in enumerate(plan):
+                    if slot is not None:
+                        a = addr[i]
+                        if type(slot) is frozenset:
+                            if a not in slot:
+                                break
+                        elif a != slot:
+                            break
+                else:
+                    return True
+        return False
+
+    def find_rule(
+        self,
+        cube_id: str,
+        addr: tuple[str, ...],
+        dimension_ids: list[str],
+        _prepared: list[tuple["Rule", tuple, int]] | None = None,
+    ) -> Rule | None:
         """Return the best matching rule for ``addr``.
 
         Selection rules:
@@ -1133,9 +1287,35 @@ class Workspace:
         best_rule: Rule | None = None
         best_specificity = -1
 
+        if _prepared is not None:
+            for r, plan, specificity in _prepared:
+                if len(plan) != len(addr):
+                    continue
+                applies = True
+                for i, slot in enumerate(plan):
+                    if slot is not None:
+                        a = addr[i]
+                        if type(slot) is frozenset:
+                            if a not in slot:
+                                applies = False
+                                break
+                        elif a != slot:
+                            applies = False
+                            break
+                if not applies:
+                    continue
+                if specificity > best_specificity:
+                    best_specificity = specificity
+                    best_rule = r
+                elif specificity == best_specificity and specificity >= 0:
+                    # Same specificity: later rule overrides earlier one (last wins).
+                    best_rule = r
+            return best_rule
+
         rule_ids = self._cube_ordered_rule_ids(cube_id)
 
         cube = self.cubes.get(cube_id)
+        sel_cache: dict[tuple[str, str], frozenset[str]] = {}
         for idx, rid in enumerate(rule_ids):
             r = self.rules[rid]
             # Recompute the effective mask from the rule's stored targets so
@@ -1151,7 +1331,9 @@ class Workspace:
             # Check whether this rule applies to the given address.
             applies = True
             for i, item_id in enumerate(mask):
-                if item_id is not None and addr[i] != item_id:
+                if item_id is not None and not self._mask_slot_matches(
+                    dimension_ids[i], item_id, addr[i], sel_cache
+                ):
                     applies = False
                     if _DEBUG_RULE_MATCH:
                         print(f"[DEBUG RULE MATCH]   -> mismatch at slot {i}: mask={item_id}, addr={addr[i]}")
@@ -1217,10 +1399,28 @@ class Workspace:
         for r, _mask, _spec in rules:
             result[r.id] = {"overrules": set(), "overruled_by": set()}
 
+        sel_sets: dict[tuple[str, str], frozenset[str]] = {}
+
+        def _resolve_slot(dim_id: str, v: str) -> frozenset[str]:
+            if is_selector_token(v):
+                key = (dim_id, v.strip().upper())
+                ids = sel_sets.get(key)
+                if ids is None:
+                    ids = frozenset(self.selector_item_ids(*key))
+                    sel_sets[key] = ids
+                return ids
+            return frozenset({v})
+
         def masks_intersect(a: tuple[str | None, ...], b: tuple[str | None, ...]) -> bool:
-            for va, vb in zip(a, b):
-                if va is not None and vb is not None and va != vb:
-                    return False
+            # Selector sentinels make overlap data-dependent: resolve them to
+            # item-id sets and intersect. DET and AGG are disjoint by
+            # construction, so %DET vs %AGG correctly reports no overlap.
+            for i, (va, vb) in enumerate(zip(a, b)):
+                if va is None or vb is None or va == vb:
+                    continue
+                if _resolve_slot(dimension_ids[i], va) & _resolve_slot(dimension_ids[i], vb):
+                    continue
+                return False
             return True
 
         # Pairwise comparison: precedence is uniform across all common

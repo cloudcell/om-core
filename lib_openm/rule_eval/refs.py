@@ -29,6 +29,15 @@ def _validate_dynamic_bound(expr: str) -> None:
                 f"wildcard not allowed in dynamic bounds"
             )
 
+    # Item selectors (%DET/%AGG) name a set, not a single cell — reject
+    # anywhere they appear in item position (after a '.', '[' or ',').
+    if "%" in expr:
+        if re.search(r"[.\[,]\s*%", expr):
+            raise RuleValidationError(
+                f"Dynamic bound $<{expr}> must resolve to a single cell; "
+                f"item selectors (%DET/%AGG) not allowed in dynamic bounds"
+            )
+
 
 def _parse_ref_segment(segment: str) -> tuple[str, str]:
     """Parse a single Improv-style reference segment into (dim_name, item_name).

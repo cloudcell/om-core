@@ -117,6 +117,25 @@ def _cmd_query(
             raise ValueError("cube_detail query requires cube_id parameter")
         return cmd_cube_detail(engine, cube_id)
 
+    if type == "attach_impact":
+        cube_id = kwargs.get("cube_id")
+        dim_id = kwargs.get("dim_id")
+        if not cube_id or not dim_id:
+            raise ValueError("attach_impact query requires cube_id and dim_id parameters")
+        return engine.analyze_attach_impact(cube_id, dim_id)
+
+    if type == "unresolved_refs":
+        return engine.diagnostics_unresolved_refs()
+
+    if type == "error_count":
+        max_cells = kwargs.get("max_cells")
+        if max_cells is not None:
+            return engine.diagnostics_error_count(max_cells=int(max_cells))
+        return engine.diagnostics_error_count()
+
+    if type == "serialize_tombstones":
+        return engine.serialize_tombstones()
+
     if type == "cube_detach_impact":
         cube_id = kwargs.get("cube_id")
         dim_id = kwargs.get("dim_id")
@@ -540,7 +559,8 @@ def _cmd_query(
         for view in engine.list_views():
             views.append({
                 "id": view.id,
-                "name": view.name if hasattr(view, 'name') else view.id
+                "name": view.name if hasattr(view, 'name') else view.id,
+                "cube_id": getattr(view, 'cube_id', None)
             })
         return {"type": "view_list", "views": views}
 
@@ -721,6 +741,7 @@ def cmd_cell_detail(
     explain_dto: dict[str, Any] = {
         "source": getattr(explain, "source", "empty"),
         "rule_body": getattr(explain, "rule_body", None),
+        "rule_id": getattr(explain, "rule_id", None),
         "error": getattr(explain, "error", None),
         "depends": _serialize_depends(getattr(explain, "depends", None)),
     }
@@ -779,6 +800,7 @@ def cmd_cell_range(
                 "explain": {
                     "source": getattr(explain, "source", "empty"),
                     "rule_body": getattr(explain, "rule_body", None),
+                    "rule_id": getattr(explain, "rule_id", None),
                     "error": getattr(explain, "error", None),
                     "depends": _serialize_depends(getattr(explain, "depends", None)),
                 },
@@ -1111,7 +1133,7 @@ def cmd_rule_coverage(
     rect — python parity with the zig `rule_coverage` RPC (plan-20261206).
 
     Row-major, indexing exactly like cell_range's cells[i]. Closed enum:
-    "live" | "eclipsed" | "unreachable" | "masked" | "out".
+    "live" | "overridden" | "unreachable" | "masked" | "out".
     """
     view = engine.require_view_by_id(view_id)
     cube = engine.require_cube_by_id(view.cube_id)
@@ -1145,7 +1167,7 @@ def cmd_rule_coverage(
                 statuses.append("unreachable")
                 continue
             if getattr(winner, "id", None) != rule_id:
-                statuses.append("eclipsed")
+                statuses.append("overridden")
                 continue
             # The selected rule wins — can it reach a value here? Precedent
             # failure surfaces as a #REF! cell value (CellError, or the
@@ -1158,7 +1180,14 @@ def cmd_rule_coverage(
                 or val == "#REF!"
                 or (src == "error" and getattr(explain, "error", None) == "#REF!")
             )
-            if src == "empty" or is_ref:
+            # A dead-ref poisoned rule still reaches and computes the cell —
+            # the #REF! IS its output (source attribution present). Only an
+            # UNATTRIBUTED ref is a boundary "can't produce a value" case.
+            attributed = bool(
+                getattr(val, "source", None)
+                or getattr(explain, "error_source", None)
+            )
+            if src == "empty" or (is_ref and not attributed):
                 statuses.append("unreachable")
             else:
                 statuses.append("live")

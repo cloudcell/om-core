@@ -322,6 +322,7 @@ class CommandExecutor:
                 exec_result = ExecutionResult(
                     status=ExecutionStatus.ERROR,
                     command_id=canonical_id,
+                    data=getattr(e, "error_data", None),
                     error=str(e),
                     duration_ms=duration
                 )

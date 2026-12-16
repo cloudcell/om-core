@@ -10,13 +10,19 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace as _dc_replace
 from types import SimpleNamespace
 from typing import Any, Callable, Optional, Iterable
 
 from lib_contracts.types import CircularReferenceError, RuleValidationError, CalculationCancelledError, SnapshotInvariantError
 from lib_openm.engine_state import _EngineStateMachine
-from lib_openm.rule_eval import CubeResolver, RuleEvaluator, parse_rule_target
+from lib_openm.rule_eval import (
+    CubeResolver,
+    RuleEvaluator,
+    parse_rule_target,
+    MASK_SELECTOR_TOKENS,
+    is_selector_token,
+)
 from lib_openm.rule_eval.utils import CellError
 
 
@@ -47,8 +53,9 @@ from lib_openm.model import (
 from lib_openm.technical_ids import AT_PREFIX, CHANNEL_TO_AT_ID, normalize_technical_item_id
 from lib_openm.undo import Action, CompositeAction, UndoManager
 from lib_openm.deps import DependencyGraph
+from lib_openm import tombstones as _tombstones
 from lib_openm.config import SLOW_LOG_THRESHOLD
-from lib_utils.coerce import coerce_user_value
+from lib_utils.coerce import coerce_user_value, int_to_f64_domain
 from lib_openm.ports import (
     EVENT_CELL_UPDATED,
     EVENT_CELLS_UPDATED,
@@ -122,6 +129,315 @@ _DEBUG_ENGINE = _DEBUG_ENABLED and bool(int(os.environ.get("OPENM_DEBUG_ENGINE",
 # Debug flag for set_cell operations
 _DEBUG_SET_CELL = _DEBUG_ENABLED and bool(int(os.environ.get("OPENM_DEBUG_SET_CELL", "0")))
 
+REF_MARKER = "#REF!"
+
+
+def _reject_reserved_name(name: str, kind: str = "name") -> None:
+    """Reject the reserved ``#REF!`` marker literal — and the ``#``-prefixed
+    error-literal namespace — as a user-authored cube/dimension/item name."""
+    if name.strip().startswith("#"):
+        raise ValueError(
+            f"Invalid {kind} {name!r}: names starting with '#' are reserved "
+            "for reference markers (e.g. #REF!)"
+        )
+
+
+def _ref_has_marker(
+    cube_name: str | None,
+    pairs: Iterable[tuple[str, str]],
+) -> str | None:
+    """Return a provenance message when a ref contains a ``#REF!`` marker
+    component (dead cube/dim/item slot), else None. The marker is a
+    deliberate poison literal — the ref can never resolve."""
+    if cube_name is not None and cube_name.strip().upper() == REF_MARKER:
+        return f"unresolved reference marker: cube slot is {REF_MARKER}"
+    for dim_name, item_name in pairs:
+        if dim_name.strip().upper() == REF_MARKER:
+            return (
+                f"unresolved reference marker: dimension slot is {REF_MARKER} "
+                f"(item named {item_name!r})"
+            )
+        if item_name.strip().upper() == REF_MARKER:
+            return (
+                f"unresolved reference marker: choose a member for "
+                f"dimension {dim_name!r}"
+            )
+    return None
+
+
+# ── Reference-literal scanner (D6 parse-based rewriting) ──
+
+_AGGREGATE_CALLS = frozenset(
+    {"SUM", "AVG", "AVERAGE", "MIN", "MAX", "COUNT", "COUNTA", "SLICE"}
+)
+
+
+class _RefSpan:
+    """A located reference literal within expression text."""
+
+    __slots__ = ("start", "end", "raw", "cube_name", "pairs", "dynamic", "bracketed")
+
+    def __init__(
+        self,
+        start: int,
+        end: int,
+        raw: str,
+        cube_name: str | None,
+        pairs: list[tuple[str, str]],
+        dynamic: bool,
+        bracketed: bool,
+    ) -> None:
+        self.start = start
+        self.end = end
+        self.raw = raw
+        self.cube_name = cube_name
+        self.pairs = pairs
+        self.dynamic = dynamic
+        self.bracketed = bracketed
+
+
+def _enclosing_call_name(expr: str, pos: int) -> str | None:
+    """Return the function name whose ``NAME(`` call encloses ``pos``, or
+    None when the position is top-level or the paren is not a call."""
+    depth = 0
+    i = pos - 1
+    while i >= 0:
+        ch = expr[i]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            if depth == 0:
+                j = i - 1
+                while j >= 0 and expr[j] in " \t":
+                    j -= 1
+                k = j
+                while k >= 0 and (expr[k].isalnum() or expr[k] == "_"):
+                    k -= 1
+                name = expr[k + 1 : j + 1]
+                return name.upper() if name else None
+            depth -= 1
+        i -= 1
+    return None
+
+
+def _scan_ref_literals(expr: str) -> list[_RefSpan]:
+    """Locate every reference literal in expression text via the real
+    tokenizer grammar, returning spans + parsed (cube, pairs) for the D6
+    rewriter and D2 classifier. Unparseable literals are marked dynamic —
+    reported, never rewritten."""
+    from lib_openm.rule_eval.tokenizer import _TOKEN_RE
+    from lib_openm.rule_eval.refs import (
+        _parse_ref_segment,
+        _split_ref_chain,
+        _split_ref_inner,
+    )
+
+    out: list[_RefSpan] = []
+    for m in _TOKEN_RE.finditer(expr):
+        if m.lastgroup == "NAME":
+            # A bare name inside call parens is a dim-only context ref
+            # (_AstCtxRef — e.g. POS(Year)); it is still dead when its dim
+            # is detached/deleted, so it must poison like any ref literal.
+            # A name followed by '(' is a callee, not a ref.
+            text = m.group()
+            name = text.strip()
+            if (
+                name
+                and _enclosing_call_name(expr, m.start()) is not None
+                and expr[m.end() : m.end() + 1] != "("
+            ):
+                start = m.start() + (len(text) - len(text.lstrip()))
+                out.append(
+                    _RefSpan(start, start + len(name), name, None, [(name, "")], False, False)
+                )
+            continue
+        if m.lastgroup != "REF":
+            continue
+        raw = m.group()
+        start, end = m.start(), m.end()
+        inner = raw
+        if inner.startswith("*["):
+            inner = inner[1:]
+        bracketed = "[" in inner
+        cube_name: str | None = None
+        body = inner
+        if "::" in body:
+            prefix, rest = body.split("::", 1)
+            cube_name = prefix.strip() or None
+            body = rest.strip()
+        if body.startswith("[") and body.endswith("]"):
+            body = body[1:-1].strip()
+        dynamic = "$<" in body
+        pairs: list[tuple[str, str]] = []
+        try:
+            for part in _split_ref_inner(body):
+                if "(" in part and ")" in part:
+                    dynamic = True
+                    continue
+                for seg in _split_ref_chain(part):
+                    pairs.append(_parse_ref_segment(seg))
+        except (SyntaxError, ValueError):
+            dynamic = True
+            pairs = []
+        out.append(
+            _RefSpan(start, end, raw, cube_name, pairs, dynamic, bracketed)
+        )
+    return out
+
+
+def _splice_refs(expr: str, edits: list[tuple[_RefSpan, str]]) -> str:
+    """Apply ``(span, insertion_text)`` splices to expression text,
+    back-to-front so earlier span offsets stay valid (D6/A3).
+
+    - bracketed spans: ``insertion`` is placed immediately before the
+      closing ``]``
+    - unbracketed spans: ``insertion`` is appended at the ref's end
+    """
+    for span, insertion in sorted(edits, key=lambda e: e[0].start, reverse=True):
+        if span.bracketed and span.raw.endswith("]"):
+            pos = span.end - 1
+            expr = expr[:pos] + insertion + expr[pos:]
+        else:
+            expr = expr[: span.end] + insertion + expr[span.end :]
+    return expr
+
+
+def _poison_ref_component(span: _RefSpan, position: str, name: str) -> str:
+    """Replace the component matching ``name`` (case-insensitive) in
+    ``position`` ('cube'|'dim'|'item') with ``#REF!`` inside ``span.raw``.
+    Positional poison grammar: only the dead slot is replaced; every other
+    name is preserved verbatim (D12). ``#REF!`` components are never
+    re-poisoned (D13 freeze)."""
+    import re as _re
+
+    raw = span.raw
+    if position == "cube":
+        if span.cube_name is None or span.cube_name.upper() == REF_MARKER:
+            return raw
+        return _re.sub(rf"(?i)^{_re.escape(name)}(?=::)", REF_MARKER, raw, count=1)
+
+    # Cube-position marker seals the whole ref — no pair may be touched (D13).
+    if span.cube_name is not None and span.cube_name.upper() == REF_MARKER:
+        return raw
+
+    new_pairs = list(span.pairs)
+    touched = False
+    for idx, (dim_name, item_name) in enumerate(new_pairs):
+        if position == "dim" and dim_name.lower() == name.lower():
+            if dim_name.upper() == REF_MARKER:
+                continue  # pair already frozen at dim position (D13)
+            new_pairs[idx] = (REF_MARKER, item_name)
+            touched = True
+        elif position == "item" and item_name.lower() == name.lower():
+            if dim_name.upper() == REF_MARKER:
+                continue  # pair frozen — item slot sealed (D13)
+            new_pairs[idx] = (dim_name, REF_MARKER)
+            touched = True
+    if not touched:
+        return raw
+
+    # Rebuild textually, preserving separators/whitespace: split the pair
+    # region on top-level ':'/',' boundaries and substitute touched pairs.
+    def _render(chain: str) -> str:
+        segs = _split_top_level(chain)
+        out: list[str] = []
+        pi = 0
+        for s in segs:
+            if s in (":", ","):
+                out.append(s)
+            elif pi < len(new_pairs):
+                d, it = new_pairs[pi]
+                pi += 1
+                out.append(f"{d}.{it}" if it else d)
+            else:
+                out.append(s)
+        return "".join(out)
+
+    if "[" in raw:
+        head, _, tail = raw.partition("[")
+        inner, _, closer = tail.rpartition("]")
+        # `…:Dim[SEQ]` sugar tail — the last head segment IS the last
+        # pair's dim slot and the bracket content its item slot, so the
+        # dead component is replaced in place: `D.I:Year[PREV]` →
+        # `D.I:#REF![PREV]` (dim poison) or `D.I:Year[#REF!]` (item
+        # poison). The head prefix (earlier chain pairs after any
+        # `Cube::`) re-renders through _render so its pair substitution
+        # still applies.
+        cube_head = ""
+        chain_head = head
+        if "::" in chain_head:
+            cube_head, _, chain_head = chain_head.partition("::")
+            cube_head += "::"
+        segs = _split_top_level(chain_head)
+        nonsep = [i for i, s in enumerate(segs) if s not in (":", ",")]
+        if (
+            nonsep
+            and len(nonsep) == len(span.pairs)
+            and segs[nonsep[-1]].strip().lower() == span.pairs[-1][0].lower()
+        ):
+            prefix_text = "".join(segs[: nonsep[-1]])
+            d, it = new_pairs[-1]
+            out_head = REF_MARKER if d.upper() == REF_MARKER else segs[nonsep[-1]]
+            inner_text = REF_MARKER if it.upper() == REF_MARKER else inner
+            return (
+                cube_head
+                + _render(prefix_text)
+                + out_head
+                + "["
+                + inner_text
+                + ("]" + closer if closer else "]")
+            )
+        return head + "[" + _render(inner) + ("]" + closer if closer else "]")
+    if "::" in raw:
+        head, _, chain = raw.partition("::")
+        return head + "::" + _render(chain)
+    return _render(raw)
+
+
+def _split_top_level(text: str) -> list[str]:
+    """Split ref body text on top-level ':' and ',' separators, keeping the
+    separators as their own list entries. ``$<...>`` and ``[...]`` regions
+    never split."""
+    out: list[str] = []
+    buf: list[str] = []
+    dyn = 0
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < len(text) else ""
+        if ch == "$" and nxt == "<":
+            dyn += 1
+            buf.append(ch)
+            buf.append("<")
+            i += 2
+            continue
+        if ch == ">" and dyn:
+            dyn -= 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ":," and dyn == 0:
+            out.append("".join(buf))
+            out.append(ch)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    out.append("".join(buf))
+    return [s for s in out if s != ""]
+
+
+class AttachRefResolutionRequired(RuleValidationError):
+    """Raised by ``attach_dimension_to_cube`` when unresolvable RHS refs
+    exist and no ``ref_resolution`` mode was given (D3). Carries the full
+    impact payload on ``.impact`` for the wire's ``error.data``."""
+
+    def __init__(self, message: str, impact: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.impact = impact
+        self.error_data = {"impact": impact}
+
 
 def _normalize_addr_for_cube(cube: Cube, addr: tuple[str, ...]) -> tuple[str, ...]:
     """Ensure address includes @ dimension coordinate for internal use.
@@ -171,6 +487,11 @@ class Explain:
     addr: tuple[str, ...]
     rule_body: str | None = None
     error: str | None = None
+    rule_id: str | None = None
+    # Error-source attribution (error-tracking MVP) — the dead-ref
+    # provenance record when the cell's value is a CellError carrying
+    # `source`; None otherwise. Never serialized — recomputed on open.
+    error_source: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -479,6 +800,14 @@ class _EngineCore:
 
         impacted_cubes.sort(key=lambda entry: str(entry["cube_name"]).lower())
 
+        # R11 early signal for GUI blocking: whether the normalized
+        # deletion covers every item, and whether it would be rejected
+        # (empties a cube-attached dimension). cube_count only counts
+        # cubes with data on the deleted items, so an attached-but-empty
+        # cube is invisible to it.
+        would_empty = len(ordered_item_ids) >= len(dim.items)
+        attached = any(dim_id in c.dimension_ids for c in self._ws.cubes.values())
+
         # Count affected rules (anchored rules + general rules)
         affected_anchored = 0
         affected_rules = 0
@@ -503,6 +832,36 @@ class _EngineCore:
             if len(r.addr_mask) > dim_slot and r.addr_mask[dim_slot] in seen:
                 affected_rules += 1
 
+        # RHS-reference scan: a rule whose expression references a deleted
+        # item poisons on deletion even when its addr_mask does not pin the
+        # dim at all — the mask-only count misses those rules.
+        deleted_names_cf = {it.name.casefold() for it in dim.items if it.id in seen}
+        dim_name_cf = dim.name.casefold()
+        rhs_rule_ids = self._rules_rhs_referencing_items(dim_name_cf, deleted_names_cf)
+
+        mask_rule_ids = self._rules_mask_referencing_items(dim_id, seen)
+        unique_rule_ids = mask_rule_ids | rhs_rule_ids
+
+        # View-references detail feed for the consequence dialog.
+        _DETAILS_CAP = 500
+        details: list[dict[str, Any]] = []
+        for rid in sorted(unique_rule_ids):
+            if len(details) >= _DETAILS_CAP:
+                break
+            r = self._ws.rules.get(rid)
+            if r is None:
+                continue
+            cube = self._ws.cubes.get(r.cube_id)
+            via = ("target+rhs" if rid in mask_rule_ids and rid in rhs_rule_ids
+                   else "target" if rid in mask_rule_ids else "rhs")
+            details.append({
+                "rule_id": rid,
+                "cube_id": r.cube_id,
+                "cube_name": cube.name if cube is not None else r.cube_id,
+                "expression": r.expression,
+                "via": via,
+            })
+
         return {
             "dim_id": dim.id,
             "dim_name": dim.name,
@@ -513,8 +872,47 @@ class _EngineCore:
             "impacted_cubes": impacted_cubes,
             "affected_anchored_rules": affected_anchored,
             "affected_rules": affected_rules,
-            "total_affected_rules": affected_anchored + affected_rules,
+            "affected_rhs_rules": len(rhs_rule_ids),
+            "total_affected_rules": len(unique_rule_ids),
+            "affected_rule_details": details,
+            "affected_rule_details_truncated": len(unique_rule_ids) > len(details),
+            "would_empty_dimension": would_empty,
+            "delete_would_be_rejected": would_empty and attached,
         }
+
+    def _rules_mask_referencing_items(self, dim_id: str, item_ids: set[str]) -> set[str]:
+        """Rule ids whose addr_mask pins a deleted item on this dim."""
+        out: set[str] = set()
+        for rid, r in self._ws.rules.items():
+            cube = self._ws.cubes.get(r.cube_id)
+            if cube is None or r.addr_mask is None or dim_id not in cube.dimension_ids:
+                continue
+            dim_slot = cube.dimension_ids.index(dim_id)
+            if len(r.addr_mask) > dim_slot and r.addr_mask[dim_slot] in item_ids:
+                out.add(rid)
+        return out
+
+    def _rules_rhs_referencing_items(self, dim_name_cf: str, item_names_cf: set[str]) -> set[str]:
+        """Rule ids whose expression references any of the named items on the
+        named (casefolded) dimension — the RHS half of deletion impact."""
+        from .rule_eval import _SEQ_KEYWORDS
+        out: set[str] = set()
+        for rid, r in self._ws.rules.items():
+            expr = getattr(r, "expression", "") or ""
+            if not expr:
+                continue
+            for _cube_name, pairs in self._extract_trace_refs(expr):
+                for d_name, i_name in pairs:
+                    if not d_name or not i_name or d_name == "*":
+                        continue
+                    if (d_name.casefold() == dim_name_cf
+                            and i_name != "*"
+                            and not i_name.startswith("%")
+                            and not i_name.startswith("#")
+                            and i_name.upper() not in _SEQ_KEYWORDS
+                            and i_name.casefold() in item_names_cf):
+                        out.add(rid)
+        return out
 
     def analyze_dimension_deletion_impact(self, dim_id: str, item_ids: list[str]) -> dict[str, Any]:
         """Analyze the impact of deleting an entire dimension (all its items + the dimension itself).
@@ -550,11 +948,27 @@ class _EngineCore:
                 if r.addr_mask and dim_slot < len(r.addr_mask):
                     if r.addr_mask[dim_slot] is not None:
                         rules += 1
-        
+
+        # RHS-reference scan: deleting the whole dimension poisons every
+        # ref that mentions it — wildcards, % selectors and seq keywords
+        # included (unlike item deletes, which only hit named items).
+        dim_name_cf = str(item_impact.get("dim_name", "")).casefold()
+        rhs_rule_ids: set[str] = set()
+        for rid, r in self._ws.rules.items():
+            expr = getattr(r, "expression", "") or ""
+            if not expr:
+                continue
+            for _cube_name, pairs in self._extract_trace_refs(expr):
+                if any(d_name and d_name.casefold() == dim_name_cf
+                       for d_name, _i in pairs):
+                    rhs_rule_ids.add(rid)
+                    break
+
         return {
             "total_data_cells": total_data_cells,
             "anchored_rules": anchored_rules,
             "rules": rules,
+            "rhs_rules": len(rhs_rule_ids),
         }
 
     def delete_dimension_items(self, dim_id: str, item_ids: Iterable[str]) -> dict[str, Any]:
@@ -564,6 +978,20 @@ class _EngineCore:
             return impact
 
         dim = self.require_dimension_by_id(dim_id)
+
+        # Invariant R11: deleting every item of a cube-attached
+        # dimension is rejected — the cube would gain a zero-cardinality
+        # address space. Unattached dims may be emptied. Must be a
+        # membership scan: impact["cube_count"] only counts cubes with
+        # data on the deleted items.
+        if len(delete_ids) >= len(dim.items):
+            attached = any(
+                dim_id in cube.dimension_ids for cube in self._ws.cubes.values()
+            )
+            if attached:
+                raise ValueError(
+                    f"Cannot delete all items of dimension '{dim.name}' — "
+                    "it is used by a cube (add an item or detach first)")
 
         # Save old column keys for views that use this dimension on the column axis
         affected_views: list[tuple[str, list[tuple[str, ...]], dict[int, int]]] = []
@@ -575,6 +1003,7 @@ class _EngineCore:
         
         # Get item names before deletion for rule updates
         deleted_item_names = {it.name for it in dim.items if it.id in delete_ids}
+        deleted_id_to_name = {it.id: it.name for it in dim.items if it.id in delete_ids}
         
         dim.items = [it for it in dim.items if it.id not in delete_ids]
 
@@ -631,7 +1060,40 @@ class _EngineCore:
                 }
 
         # Record rule diagnostics for deleted items; evaluator surfaces #REF!.
-        self._mark_deleted_item_in_all_rules(dim.name, deleted_item_names)
+        self._mark_deleted_item_in_all_rules(dim.name, deleted_item_names, deleted_id_to_name)
+        # D12 — positional poisoning: `Dim.Item` → `Dim.#REF!` in every rule
+        # referencing a deleted item (other slots preserved).
+        for deleted_name in deleted_item_names:
+            self._poison_refs_in_rules(
+                "item", deleted_name, component_name=f"{dim.name}.{deleted_name}"
+            )
+
+        # Poison the dead LHS slot too — `targets` pairs (Dim, DeadItem) →
+        # (Dim, "#REF!") and addr_mask slots id → "#REF!" — so the rule's
+        # own address shows the dead component instead of a dangling id,
+        # and the rule can never match a cell again (same D12 family).
+        for rid, r in list(self._ws.rules.items()):
+            cube = self._ws.cubes.get(r.cube_id)
+            if cube is None or dim_id not in cube.dimension_ids:
+                continue
+            new_targets = r.targets
+            if r.targets:
+                t = tuple(
+                    (dn, "#REF!") if dn.lower() == dim.name.lower() and it in deleted_item_names else (dn, it)
+                    for dn, it in r.targets
+                )
+                if t != r.targets:
+                    new_targets = t
+            new_mask = r.addr_mask
+            if r.addr_mask is not None:
+                slot = self._rule_mask_slot(cube, dim_id, r.addr_mask)
+                entry = r.addr_mask[slot] if slot is not None else None
+                if entry is not None and (entry in delete_ids or entry in deleted_item_names):
+                    m = list(r.addr_mask)
+                    m[slot] = "#REF!"
+                    new_mask = tuple(m)
+            if new_targets is not r.targets or new_mask is not r.addr_mask:
+                self._ws.rules[rid] = _dc_replace(r, targets=new_targets, addr_mask=new_mask)
 
         # Drop page selections pointing to deleted items in this dimension.
         for view in self._ws.views.values():
@@ -652,7 +1114,533 @@ class _EngineCore:
             RuleDiagnostic(original_ref=original_ref, kind=kind, deleted_id=deleted_id, code=code)
         )
 
-    def _mark_deleted_item_in_all_rules(self, dim_name: str, deleted_item_names: set[str]) -> None:
+    def _missing_scalar_ref_dims(
+        self, span: _RefSpan, expr: str, rule_cube: Cube
+    ) -> tuple[Cube | None, list[Dimension]]:
+        """Shared under-specification check (D10/D11): returns (target_cube,
+        [missing dims]) for a scalar ref, or (None, []) when the ref is out
+        of scope (dynamic, dangling cube, same-cube, aggregate position)."""
+        if span.dynamic or span.cube_name is None:
+            return None, []
+        target = self._find_cube_by_name(span.cube_name)
+        if target is None or target.id == rule_cube.id:
+            return None, []
+        if _enclosing_call_name(expr, span.start) in _AGGREGATE_CALLS:
+            return target, []
+        if any(".." in it for _, it in span.pairs):
+            return target, []
+        if any(it.strip() == "*" for _, it in span.pairs):
+            return target, []
+        named = {dn.strip().lower() for dn, _ in span.pairs}
+        wildcard_covered: set[str] = set()
+        for dn, it in span.pairs:
+            if dn.strip() == "*" and it.strip() and it.strip() != "*":
+                owners = {
+                    d.id
+                    for d in self._ws.dimensions.values()
+                    if any(i.name.lower() == it.strip().lower() for i in d.items)
+                }
+                if len(owners) == 1:
+                    wildcard_covered |= owners
+        rule_dims = set(rule_cube.dimension_ids)
+        missing = [
+            self._ws.dimensions[did]
+            for did in target.dimension_ids
+            if did != "@"
+            and did in self._ws.dimensions
+            and self._ws.dimensions[did].name.lower() not in named
+            and did not in wildcard_covered
+            and did not in rule_dims
+        ]
+        return target, missing
+
+    def diagnostics_unresolved_refs(self) -> dict[str, Any]:
+        """D11 worklist: every RHS ref that cannot resolve — under-specified
+        scalar refs (missing pairs) and ``#REF!`` markers (both shapes)."""
+        worklist: list[dict[str, Any]] = []
+        for rule in self._ws.rules.values():
+            cube = self.find_cube_by_id(rule.cube_id)
+            if cube is None:
+                continue
+            expr = self._normalize_expression(rule.expression)
+            for span in _scan_ref_literals(expr):
+                if span.cube_name is not None and span.cube_name.strip().upper() == REF_MARKER:
+                    worklist.append({
+                        "rule_id": rule.id,
+                        "ref_text": span.raw,
+                        "kind": "dead_cube",
+                        "repairable": False,
+                    })
+                    continue
+                for dn, it in span.pairs:
+                    if dn.strip().upper() == REF_MARKER:
+                        # Dim slot poisoned — repairable iff the dim can be
+                        # identified (detach: dim still exists → diagnostic
+                        # record's deleted_id names it).
+                        deleted_id = self._diagnostic_deleted_id(rule.id)
+                        repairable = bool(
+                            deleted_id and deleted_id in self._ws.dimensions
+                        )
+                        worklist.append({
+                            "rule_id": rule.id,
+                            "ref_text": span.raw,
+                            "kind": "dead_dim",
+                            "item_name": it,
+                            "repairable": repairable,
+                        })
+                    elif it.strip().upper() == REF_MARKER:
+                        dim = next(
+                            (d for d in self._ws.dimensions.values()
+                             if d.name.lower() == dn.strip().lower()),
+                            None,
+                        )
+                        worklist.append({
+                            "rule_id": rule.id,
+                            "ref_text": span.raw,
+                            "kind": "dead_item",
+                            "dim_name": dn,
+                            "repairable": dim is not None,
+                        })
+                target, missing = self._missing_scalar_ref_dims(span, expr, cube)
+                if target is not None and missing:
+                    worklist.append({
+                        "rule_id": rule.id,
+                        "ref_text": span.raw,
+                        "kind": "under_specified",
+                        "missing_dims": [d.name for d in missing],
+                        "repairable": True,
+                    })
+        return {"refs": worklist}
+
+    def serialize_tombstones(self) -> dict:
+        """Snapshot the tombstone ledger for transport — the client ferries it
+        as the ``tombstones.json`` .omz member (never inside model.json).
+        Unclaimed markers self-heal into anonymous tombstones first so the
+        saved member carries recovered sites."""
+        _tombstones.ensure_marker_tombstones(self._ws)
+        return _tombstones.serialize(self._ws)
+
+    def load_tombstones(self, payload: dict) -> dict:
+        """Install tombstones from a ``tombstones.json`` payload, validating
+        sites against current rule text (dead sites pruned, no faults)."""
+        n = _tombstones.load(self._ws, payload, self._ws.rules)
+        self._cell_cache.clear()
+        return {"tombstones_loaded": n}
+
+    def diagnostics_error_count(self, max_cells: int = 200_000) -> dict:
+        """Count-only error census (error-tracking MVP — the additive subset
+        of the full plan's error_report). Roots dedup by cause:
+        dead refs → (component_kind, component_name); eval errors →
+        (rule_id, code); ungroupable cells count once each in unknown_count.
+        Scans stored cell values — lazily-computed cells not yet evaluated
+        contribute nothing (matches visible-error semantics)."""
+        roots: set[tuple] = set()
+        affected_rules: set[str] = set()
+        cells = unknown = 0
+        truncated = False
+        # by_cube: same dedup spaces accumulated per cube — roots/rules keyed
+        # identically, scoped to the cube that owns the site/cell.
+        by_cube: dict[str, dict] = {}
+
+        def _cc(cube_id: str) -> dict:
+            cc = by_cube.get(cube_id)
+            if cc is None:
+                cc = by_cube[cube_id] = {
+                    "roots": set(), "rules": set(), "cells": 0, "unknown": 0,
+                }
+            return cc
+
+        # Ledger-derived problems first: a poisoned rule is a problem whether
+        # or not its cells were evaluated this session (legacy loads carry
+        # markers but no committed cells). Rebuild anonymous tombstones for
+        # unclaimed markers, then merge roots + sites into the same dedup
+        # spaces the cell scan uses. Sites also resolve rule_id → rule.cube_id
+        # for by_cube; a site whose rule no longer resolves still counts
+        # globally but lands in no cube.
+        _tombstones.ensure_marker_tombstones(self._ws)
+        for t in self._ws.tombstones:
+            if t.get("component_kind"):
+                roots.add((
+                    "dead_ref",
+                    t["component_kind"],
+                    t.get("component_name") or "",
+                ))
+            for s in t.get("sites", []):
+                affected_rules.add(s[0])
+                rule = self._ws.rules.get(s[0])
+                if rule is not None:
+                    cc = _cc(rule.cube_id)
+                    if t.get("component_kind"):
+                        cc["roots"].add((
+                            "dead_ref",
+                            t["component_kind"],
+                            t.get("component_name") or "",
+                        ))
+                    cc["rules"].add(s[0])
+        # Dead rule targets: deleting an item splices "#REF!" into the
+        # victim rule's mask (targets pair / addr_mask slot) — not its
+        # expression — so the marker ledger never sees it, and the dead
+        # coordinate's cells were purged so the cell scan can't either.
+        # A "#REF!" mask entry is a problem on its own: count the rule
+        # once, attribute a dead-item root per container dim. targets
+        # pairs carry the dim name directly; bare addr_mask slots resolve
+        # through the cube's dimension list (@-omitted masks shift by
+        # one). Item identity is already lost at splice time.
+        for rid, rule in self._ws.rules.items():
+            dead_dims: set[str] = set()
+            for pair in getattr(rule, "targets", None) or ():
+                if len(pair) >= 2 and pair[1] == "#REF!":
+                    dead_dims.add(pair[0])
+            mask = getattr(rule, "addr_mask", None)
+            if mask is not None and "#REF!" in mask:
+                cube = self._ws.cubes.get(rule.cube_id)
+                if cube is None:
+                    dead_dims.add("")
+                else:
+                    dims = cube.dimension_ids
+                    if len(mask) == len(dims):
+                        shift = 0
+                    elif dims and dims[0] == "@" and len(mask) == len(dims) - 1:
+                        shift = 1
+                    else:
+                        shift = None
+                    if shift is None:
+                        dead_dims.add("")
+                    else:
+                        for i, m in enumerate(mask):
+                            if m != "#REF!":
+                                continue
+                            di = i + shift
+                            if di < len(dims):
+                                d = self._ws.dimensions.get(dims[di])
+                                dead_dims.add(d.name if d is not None else "")
+            if not dead_dims:
+                continue
+            affected_rules.add(rid)
+            cc = _cc(rule.cube_id)
+            cc["rules"].add(rid)
+            for dn in dead_dims:
+                name = f"{dn}.(deleted item)" if dn else "(deleted item)"
+                roots.add(("dead_ref", "item", name))
+                cc["roots"].add(("dead_ref", "item", name))
+        for cube in self._ws.cubes.values():
+            if truncated:
+                break
+            cc = _cc(cube.id)
+            for addr, v in cube.data.items():
+                if not isinstance(v, CellError):
+                    continue
+                cells += 1
+                cc["cells"] += 1
+                if cells > max_cells:
+                    truncated = True
+                    cells -= 1
+                    cc["cells"] -= 1
+                    break
+                src = getattr(v, "source", None)
+                if src and src.get("rule_id"):
+                    affected_rules.add(src["rule_id"])
+                    cc["rules"].add(src["rule_id"])
+                if src and src.get("component_kind"):
+                    roots.add((
+                        "dead_ref",
+                        src["component_kind"],
+                        src.get("component_name") or src.get("detail") or "",
+                    ))
+                    cc["roots"].add((
+                        "dead_ref",
+                        src["component_kind"],
+                        src.get("component_name") or src.get("detail") or "",
+                    ))
+                    continue
+                rule_id = src.get("rule_id") if src else None
+                if rule_id is None:
+                    rule = (
+                        self._ws.find_anchored_rule(cube.id, addr)
+                        or self._ws.find_rule(cube.id, addr, cube.dimension_ids)
+                    )
+                    rule_id = rule.id if rule is not None else None
+                    if rule_id is not None:
+                        affected_rules.add(rule_id)
+                        cc["rules"].add(rule_id)
+                if rule_id is not None:
+                    roots.add(("eval", rule_id, v.code))
+                    cc["roots"].add(("eval", rule_id, v.code))
+                else:
+                    unknown += 1
+                    cc["unknown"] += 1
+        return {
+            "roots_count": len(roots),
+            "affected_rules_count": len(affected_rules),
+            "error_cells_count": cells,
+            "unknown_count": unknown,
+            "truncated": truncated,
+            "by_cube": {
+                cid: {
+                    "roots_count": len(cc["roots"]),
+                    "affected_rules_count": len(cc["rules"]),
+                    "error_cells_count": cc["cells"],
+                    "unknown_count": cc["unknown"],
+                    # Sorted so the pill/probe path can reveal a stable
+                    # "first" rule for cubes whose errors never surface as
+                    # grid cells (e.g. @fill channel).
+                    "rule_ids": sorted(cc["rules"]),
+                }
+                for cid, cc in by_cube.items()
+                if cc["roots"] or cc["rules"] or cc["cells"] or cc["unknown"]
+            },
+        }
+
+    def _diagnostic_deleted_id(self, rule_id: str) -> str | None:
+        for diag in self._rule_diagnostics.get(rule_id, []):
+            if diag.deleted_id:
+                return diag.deleted_id
+        return None
+
+    def _render_ref_pairs(self, span: _RefSpan, new_pairs: list[tuple[str, str]]) -> str:
+        """Rebuild ``span.raw`` with ``new_pairs`` substituted positionally,
+        preserving separators/whitespace (same rebuild as the D12 poisoner)."""
+        raw = span.raw
+
+        def _render(chain: str) -> str:
+            segs = _split_top_level(chain)
+            out: list[str] = []
+            pi = 0
+            for s in segs:
+                if s in (":", ","):
+                    out.append(s)
+                elif pi < len(new_pairs):
+                    d, it = new_pairs[pi]
+                    pi += 1
+                    out.append(f"{d}.{it}" if it else d)
+                else:
+                    out.append(s)
+            return "".join(out)
+
+        if "[" in raw:
+            head, _, tail = raw.partition("[")
+            inner, _, closer = tail.rpartition("]")
+            return head + "[" + _render(inner) + ("]" + closer if closer else "]")
+        if "::" in raw:
+            head, _, chain = raw.partition("::")
+            return head + "::" + _render(chain)
+        return _render(raw)
+
+    def repair_unresolved_refs(
+        self, overrides: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        """D11 mechanical repair. ``overrides`` maps ``"Dim.#REF!"``-style
+        pair keys (``"dim_name"`` for marker items, or the worklist
+        ``ref_text``) to a chosen item name — the dialog's "repair → pick
+        member" path. Without an override the dimension's current first
+        item is used, preserving the resolution today's fallback produced."""
+        overrides = overrides or {}
+        repaired = skipped = 0
+        for rid, r in list(self._ws.rules.items()):
+            cube = self.find_cube_by_id(r.cube_id)
+            if cube is None:
+                continue
+            expr = self._normalize_expression(r.expression)
+            edits: list[tuple[int, int, str]] = []
+            for span in _scan_ref_literals(expr):
+                if span.cube_name is not None and span.cube_name.strip().upper() == REF_MARKER:
+                    skipped += 1
+                    continue
+                new_pairs = list(span.pairs)
+                touched = False
+                for idx, (dn, it) in enumerate(new_pairs):
+                    if dn.strip().upper() == REF_MARKER:
+                        # Dim-slot marker — recover the name from the
+                        # diagnostic record's deleted_id (post-detach only;
+                        # deleted dims stay marked).
+                        deleted_id = self._diagnostic_deleted_id(rid)
+                        dim = self._ws.dimensions.get(deleted_id or "")
+                        if dim is not None:
+                            new_pairs[idx] = (dim.name, it)
+                            touched = True
+                        else:
+                            skipped += 1
+                    elif it.strip().upper() == REF_MARKER:
+                        dim = next(
+                            (d for d in self._ws.dimensions.values()
+                             if d.name.lower() == dn.strip().lower()),
+                            None,
+                        )
+                        if dim is None or not dim.items:
+                            skipped += 1
+                            continue
+                        chosen = overrides.get(dn.strip()) or overrides.get(f"{dn}.{it}")
+                        item = next(
+                            (i for i in dim.items if i.name.lower() == (chosen or "").lower()),
+                            None,
+                        ) if chosen else dim.items[0]
+                        new_pairs[idx] = (dn, item.name if item else dim.items[0].name)
+                        touched = True
+                if touched:
+                    edits.append((span.start, span.end, self._render_ref_pairs(span, new_pairs)))
+                    repaired += 1
+                    continue
+                # Under-specified scalar ref → append missing-dim pins.
+                target, missing = self._missing_scalar_ref_dims(span, expr, cube)
+                if target is not None and missing:
+                    insertion = "".join(
+                        f":{d.name}.{(d.items[0].name if d.items else '')}"
+                        for d in missing
+                    )
+                    if span.bracketed and span.raw.endswith("]"):
+                        pos = span.end - 1
+                        edits.append((pos, pos, insertion))
+                    else:
+                        edits.append((span.end, span.end, insertion))
+                    repaired += 1
+            if not edits:
+                continue
+            new_expr = expr
+            for start, end, text in sorted(edits, reverse=True):
+                new_expr = new_expr[:start] + text + new_expr[end:]
+            self._ws.rules[rid] = type(r)(
+                id=r.id,
+                cube_id=r.cube_id,
+                expression=new_expr,
+                addr_mask=r.addr_mask,
+                targets=r.targets,
+                is_anchored=r.is_anchored,
+            )
+            self._relink_rule_tombstones(rid)
+        if repaired:
+            self._ws._invalidate_rule_index()
+            self._cell_cache.clear()
+        return {"refs_repaired": repaired, "refs_skipped": skipped}
+
+    def _relink_rule_tombstones(self, rule_id: str) -> None:
+        """Re-attach tombstone marker sites after a rule expression rewrite
+        (positional re-link — cheap early-out when no tombstones exist)."""
+        if not self._ws.tombstones:
+            return
+        r = self._ws.rules.get(rule_id)
+        if r is not None:
+            _tombstones.relink_sites(
+                self._ws, rule_id, self._normalize_expression(r.expression or "")
+            )
+
+    def _poison_refs_in_rules(
+        self,
+        position: str,
+        name: str,
+        cube_name_filter: str | None = None,
+        component_name: str | None = None,
+    ) -> int:
+        """Rewrite dead ref components to ``#REF!`` across rule expressions
+        (D12 positional poisoning; D13 freeze is enforced inside
+        ``_poison_ref_component``).
+
+        ``position``: ``'cube'`` | ``'dim'`` | ``'item'``; ``name`` is the
+        dead component's name. ``cube_name_filter`` scopes pair poisoning to
+        refs targeting a specific cube (detach case — the dim still exists
+        on other cubes). ``component_name`` is the tombstone-facing name —
+        pass the qualified ``Dim.Item`` form for items. Returns the number
+        of rules rewritten."""
+        changed = 0
+        sites: list[tuple[str, int]] = []  # (rule_id, marker byte pos)
+        for rid, r in list(self._ws.rules.items()):
+            expr = self._normalize_expression(r.expression)
+            edits: list[tuple[int, int, str, int]] = []
+            for span in _scan_ref_literals(expr):
+                if cube_name_filter is not None:
+                    # Detach scope (amended): an unqualified ref is dead iff
+                    # the RULE's own cube is the detached one — refs resolve
+                    # against the owning cube's dims, so the dim being alive
+                    # globally is irrelevant. Qualified refs are dead only
+                    # when they name the detached cube.
+                    if span.cube_name is not None:
+                        if span.cube_name.strip().lower() != cube_name_filter.strip().lower():
+                            continue
+                    else:
+                        rc = self._ws.cubes.get(r.cube_id)
+                        if rc is None or rc.name.strip().lower() != cube_name_filter.strip().lower():
+                            continue
+                poisoned = _poison_ref_component(span, position, name)
+                if poisoned != span.raw:
+                    # The newly written marker sits at the first divergence
+                    # between old and new span text (the substituted slot).
+                    i = 0
+                    lim = min(len(span.raw), len(poisoned))
+                    while i < lim and span.raw[i] == poisoned[i]:
+                        i += 1
+                    edits.append((span.start, span.end, poisoned, i))
+            if not edits:
+                continue
+            new_expr = expr
+            site_chars: list[int] = []
+            # Existing tombstone sites for this rule — their recorded byte
+            # positions shift with the splices; carry them through so the
+            # old tombstones keep their own markers.
+            old_sites: list[list] = []  # [tombstone, site_idx, char_pos]
+            for _t in self._ws.tombstones:
+                for _idx, _s in enumerate(_t.get("sites", [])):
+                    if _s[0] == rid:
+                        old_sites.append([
+                            _t, _idx,
+                            len(expr.encode("utf-8")[: _s[1]].decode("utf-8", errors="ignore")),
+                        ])
+            for start, end, text, moff in sorted(edits, key=lambda e: e[0], reverse=True):
+                new_expr = new_expr[:start] + text + new_expr[end:]
+                delta = len(text) - (end - start)
+                site_chars = [p + delta if p > start else p for p in site_chars]
+                site_chars.append(start + moff)
+                for os_ in old_sites:
+                    if os_[2] > start:
+                        os_[2] += delta
+            for _t, _idx, _cpos in old_sites:
+                _t["sites"][_idx] = [rid, len(new_expr[:_cpos].encode("utf-8"))]
+            sites.extend(
+                (rid, len(new_expr[:p].encode("utf-8"))) for p in site_chars
+            )
+            self._ws.rules[rid] = type(r)(
+                id=r.id,
+                cube_id=r.cube_id,
+                expression=new_expr,
+                addr_mask=r.addr_mask,
+                targets=r.targets,
+                is_anchored=r.is_anchored,
+            )
+            changed += 1
+        if changed:
+            self._ws._invalidate_rule_index()
+            self._cell_cache.clear()
+        if sites:
+            if position == "item":
+                detail = f"deleted item '{component_name or name}'"
+            elif position == "dim":
+                detail = (
+                    f"dimension '{name}' detached from cube '{cube_name_filter}'"
+                    if cube_name_filter else f"deleted dimension '{name}'"
+                )
+            else:
+                detail = f"deleted cube '{name}'"
+            _tombstones.record_tombstone(
+                self._ws, position, component_name or name, detail, sites
+            )
+        return changed
+
+    def _rule_mask_slot(self, cube: Any, dim_id: str, mask: tuple) -> int | None:
+        """Mask slot for dim_id — arity-relative: an @-omitted mask (len ==
+        arity - 1 with @ first) aligns to non-@ dims, same convention as
+        detach's drop_idx."""
+        try:
+            idx = cube.dimension_ids.index(dim_id)
+        except ValueError:
+            return None
+        arity = len(cube.dimension_ids)
+        if len(mask) == arity:
+            return idx
+        if arity > 0 and cube.dimension_ids[0] == "@" and len(mask) == arity - 1 and idx > 0:
+            return idx - 1
+        return None
+
+    def _mark_deleted_item_in_all_rules(
+        self, dim_name: str, deleted_item_names: set[str], deleted_id_to_name: dict[str, str] | None = None
+    ) -> None:
         """Record diagnostics for rules referencing deleted dimension items.
 
         Rule expression text is preserved; the evaluator surfaces CellError("#REF!")
@@ -685,14 +1673,17 @@ class _EngineCore:
                     if t_dim_name.lower() == dim_name.lower() and t_item_name in deleted_item_names:
                         self._add_rule_diagnostic(rid, f"{t_dim_name}.{t_item_name}", "dimension_item", t_item_name)
                         affected = True
-            if r.addr_mask:
+            if r.addr_mask and deleted_id_to_name:
                 cube = self._ws.cubes.get(r.cube_id)
                 if cube:
-                    for slot, d_id in enumerate(cube.dimension_ids):
+                    for d_id in cube.dimension_ids:
                         dim = self._ws.dimensions.get(d_id)
                         if dim and dim.name.lower() == dim_name.lower():
-                            if slot < len(r.addr_mask) and r.addr_mask[slot] in deleted_item_names:
-                                self._add_rule_diagnostic(rid, f"{dim_name}.{r.addr_mask[slot]}", "dimension_item", r.addr_mask[slot])
+                            slot = self._rule_mask_slot(cube, d_id, r.addr_mask)
+                            entry = r.addr_mask[slot] if slot is not None else None
+                            if entry is not None and (entry in deleted_id_to_name or entry in deleted_item_names):
+                                item_name = deleted_id_to_name.get(entry, entry)
+                                self._add_rule_diagnostic(rid, f"{dim_name}.{item_name}", "dimension_item", item_name)
                                 affected = True
                             break
             if affected:
@@ -712,14 +1703,17 @@ class _EngineCore:
                     if t_dim_name.lower() == dim_name.lower() and t_item_name in deleted_item_names:
                         self._add_rule_diagnostic(rid, f"{t_dim_name}.{t_item_name}", "dimension_item", t_item_name)
                         affected = True
-            if r.addr_mask:
+            if r.addr_mask and deleted_id_to_name:
                 cube = self._ws.cubes.get(r.cube_id)
                 if cube:
-                    for slot, d_id in enumerate(cube.dimension_ids):
+                    for d_id in cube.dimension_ids:
                         dim = self._ws.dimensions.get(d_id)
                         if dim and dim.name.lower() == dim_name.lower():
-                            if slot < len(r.addr_mask) and r.addr_mask[slot] in deleted_item_names:
-                                self._add_rule_diagnostic(rid, f"{dim_name}.{r.addr_mask[slot]}", "dimension_item", r.addr_mask[slot])
+                            slot = self._rule_mask_slot(cube, d_id, r.addr_mask)
+                            entry = r.addr_mask[slot] if slot is not None else None
+                            if entry is not None and (entry in deleted_id_to_name or entry in deleted_item_names):
+                                item_name = deleted_id_to_name.get(entry, entry)
+                                self._add_rule_diagnostic(rid, f"{dim_name}.{item_name}", "dimension_item", item_name)
                                 affected = True
                             break
             if affected:
@@ -931,7 +1925,10 @@ class _EngineCore:
             # Don't recompute here - that defeats the purpose of dirty marking
 
     def _mark_node_and_dependents_dirty(self, node_key: str) -> None:
-        queue = [node_key]
+        self._mark_nodes_and_dependents_dirty([node_key])
+
+    def _mark_nodes_and_dependents_dirty(self, node_keys: Iterable[str]) -> None:
+        queue = list(node_keys)
         seen: set[str] = set()
         # Clear volatile function cache when actual changes happen
         # This ensures RAND() and similar functions generate new values after changes
@@ -947,45 +1944,61 @@ class _EngineCore:
             if cube is not None and addr in cube.data:
                 if addr not in cube.user_override_addrs:
                     cube.set(addr, None)
+        # Accumulate (cube_id, addr) drops; sweep _cell_cache once at the end
+        # instead of O(#cells x #cache) per-cell scans.
+        cache_drops: set[tuple[str, tuple[str, ...]]] = set()
+        # Per-cube prepared rule masks for batch coverage checks — masks depend
+        # only on (rule, dimension_ids, cube) and are stable for this pass.
+        prepared_rules: dict[str, tuple] = {}
         while queue:
             key = queue.pop()
             if key in seen:
                 continue
             seen.add(key)
             self._dep_graph.mark_dirty(key)
-            self._clear_cached_node(key)
             # Clear cube cell data for rule cells to force recompute
-            # Parse node key to get cube_id and addr
+            # Parse node key once — shared by cache drop and rule-cell clear.
             is_rule_cell = False
             if key.startswith("cell::"):
-                parts = key.split("::")
+                parts = key.split("::", 2)
                 if len(parts) >= 3:
                     cube_id = parts[1]
                     addr = tuple(parts[2].split(",")) if parts[2] else tuple()
+                    cache_drops.add((cube_id, addr))
                     cube = self._ws.cubes.get(cube_id)
                     # Normalize address to full format (with @.value prefix) for cube data lookup
                     if cube is not None and len(addr) == len(cube.dimension_ids) - 1:
                         addr = (CHANNEL_TO_AT_ID["value"],) + addr
                     if cube is not None and addr in cube.data:
-                        # Only clear if it's a rule cell (has rule body or rule) and not a hardnumber override
+                        # Only clear if it's a rule cell and not a hardnumber override.
+                        # has_covering_rule early-exits on the first applicable rule
+                        # (anchored rules are covered by the prepared plan too).
                         if addr not in cube.user_override_addrs:
-                            has_rule_body = self._ws.find_anchored_rule(cube_id, addr) is not None
-                            has_rule = self._ws.find_rule(cube_id, addr, cube.dimension_ids) is not None
-                            if has_rule_body or has_rule:
+                            prepared = prepared_rules.get(cube_id)
+                            if prepared is None:
+                                prepared = self._ws.prepare_rule_masks(cube_id, cube.dimension_ids)
+                                prepared_rules[cube_id] = prepared
+                            if self._ws.has_covering_rule(cube_id, addr, cube.dimension_ids, _prepared=prepared):
                                 is_rule_cell = True
                                 cube.set(addr, None)
+            elif key.startswith("slice::"):
+                self._slice_cache.pop(key, None)
+            elif key.startswith("func::"):
+                self._function_cache.pop(key, None)
             # CRITICAL: For rule cells, also mark all precedents as dirty.
             # This ensures that during parallel recompute, when the rule is evaluated,
             # all its dependencies will have up-to-date values.
             if is_rule_cell:
-                preds = self._dep_graph.precedents_of(key)
-                for pred_key in preds:
+                for pred_key in self._dep_graph.precedents_of(key):
                     if pred_key not in seen:
                         queue.append(pred_key)
-            deps = self._dep_graph.dependents_of(key)
-            for dep_key in deps:
+            for dep_key in self._dep_graph.dependents_iter(key):
                 queue.append(dep_key)
-        # Debug output removed
+        if cache_drops:
+            self._cell_cache = {
+                k: v for k, v in self._cell_cache.items()
+                if (k[0], k[2]) not in cache_drops
+            }
 
     def _invalidate_cell_node(self, cube_id: str, addr: tuple[str, ...]) -> None:
         """Invalidate a cell node and all its dependents.
@@ -1059,21 +2072,23 @@ class _EngineCore:
             self._cell_cache.clear()
             return
         prefix = f"cell::{cube_id}::"
-        for node in list(self._dep_graph.nodes()):
-            if node.key.startswith(prefix):
-                self._mark_node_and_dependents_dirty(node.key)
+        seeds = [n.key for n in self._dep_graph.nodes()
+                 if n.key.startswith(prefix)]
+        # One multi-source traversal instead of a BFS per cell node.
+        self._mark_nodes_and_dependents_dirty(seeds)
         # Also clear cube data for rule cells to force recompute
-        # This is needed for cross-cube computed values like EquityValue
+        # This is needed for cross-cube computed values like EquityValue.
+        # The loop's domain is cube.data — materialized addrs, including
+        # load-restored cells that have no dep-graph node and so can never
+        # be visited by the BFS (plan-20261216-1436--02 r7/D16).
         cube = self._ws.cubes.get(cube_id)
         if cube is not None and cube.data:
+            prepared = self._ws.prepare_rule_masks(cube_id, cube.dimension_ids)
             for addr in list(cube.data.keys()):
-                # Check if this address has a rule body or rule
-                has_rule_body = self._ws.find_anchored_rule(cube_id, addr) is not None
-                has_rule = self._ws.find_rule(cube_id, addr, cube.dimension_ids) is not None
-                if has_rule_body or has_rule:
-                    # Not a hardnumber - clear to force recompute
-                    if addr not in cube.user_override_addrs:
-                        cube.set(addr, None)
+                if addr not in cube.user_override_addrs and self._ws.has_covering_rule(
+                    cube_id, addr, cube.dimension_ids, _prepared=prepared
+                ):
+                    cube.set(addr, None)
 
     def _invalidate_slice_dependent_rules(self) -> None:
         """Mark all slice/function nodes and their transitive dependents as dirty.
@@ -1084,12 +2099,55 @@ class _EngineCore:
         """
         self._slice_cache.clear()
         self._function_cache.clear()
-        for node in list(self._dep_graph.nodes()):
-            if node.key.startswith(("slice::", "func::")):
-                self._mark_node_and_dependents_dirty(node.key)
+        seeds = [n.key for n in self._dep_graph.nodes()
+                 if n.key.startswith(("slice::", "func::"))]
+        # One multi-source traversal — per-node BFS re-walked shared
+        # dependents ~N times and rescanned volatile cells per seed.
+        self._mark_nodes_and_dependents_dirty(seeds)
+        # Order-sensitive rules (POS/hierarchy/positional lookups/..ranges/
+        # seq keywords/%-selectors) produce plain cell:: nodes unreachable
+        # from the slice/func seeds — invalidate their cubes wholesale
+        # (plan-20261216-1436--02; over-inclusive scoping r2/D5).
+        self._invalidate_order_sensitive_cubes()
 
     # Hierarchy functions that depend on outline structure
     _HIERARCHY_FUNCS = {"ANCE", "DESC", "PARE", "CHIL", "PEER", "SIBL"}
+
+    # Functions whose values depend on outline/item order or structure —
+    # includes _HIERARCHY_FUNCS so one scan covers both
+    # (plan-20261216-1436--02).
+    _ORDER_SENSITIVE_FUNCS = _HIERARCHY_FUNCS | {
+        "POS", "POSMAX",                    # position readers
+        "XLS_INDEX", "XLS_MATCH", "XLS_VLOOKUP", "XLS_HLOOKUP",  # positional lookup
+        "XLS_OFFSET",                       # dynamic offsets (also volatile)
+        "CONCAT", "JOIN", "XLS_IRR", "XLS_NPV", "XLS_XIRR",      # order-dependent reductions
+        "SLICE",                            # positional range
+    }
+
+    _ORDER_SENSITIVE_SEQ_TOKENS = ("[THIS]", "[PREV]", "[NEXT]", "[FIRST]", "[LAST]")
+
+    def _rule_has_order_sensitive_funcs(self, rule) -> bool:
+        """True if the rule's value or coverage can change under outline
+        reorder/structure mutation (plan-20261216-1436--02)."""
+        expr = getattr(rule, "expression", None) or ""
+        # Whitespace-stripped: "POS (L)" tokenizes as a call (r4/D9)
+        stripped = re.sub(r"\s+", "", expr).upper()
+        if ".." in stripped:  # positional A..B ranges — seq dims (r6/D14)
+            return True
+        for func in self._ORDER_SENSITIVE_FUNCS:
+            if f"{func}(" in stripped:
+                return True
+        for tok in self._ORDER_SENSITIVE_SEQ_TOKENS:
+            if tok in stripped:
+                return True
+        for tok in MASK_SELECTOR_TOKENS:  # %DET/%AGG in refs (r6/D15)
+            if tok in stripped:
+                return True
+        for _dim_name, item_name in getattr(rule, "targets", None) or ():
+            item_upper = (item_name or "").strip().upper()
+            if item_upper == "THIS" or item_upper in MASK_SELECTOR_TOKENS:
+                return True
+        return False
 
     def _rule_has_hierarchy_funcs(self, expr: str) -> bool:
         """Check if rule contains hierarchy function calls."""
@@ -1134,36 +2192,38 @@ class _EngineCore:
                 return True
         return False
 
-    def _invalidate_hierarchy_rules_for_dim(self, dim_id: str) -> None:
-        """Invalidate all rules with hierarchy functions in cubes using this dimension.
-        
-        ANCE, DESC, PARE, CHIL, PEER, SIBL functions depend on outline structure.
-        When any item/group in a dimension changes, ALL hierarchy rules in cubes
-        using that dimension must be invalidated, since any hierarchy traversal could
-        reach the changed item even if not explicitly referenced in the rule text.
+    def _invalidate_order_sensitive_cubes(self, dim_id: str | None = None) -> None:
+        """Invalidate every cube holding an order-sensitive rule.
+
+        ``dim_id=None`` → all cubes (choke-point call after outline
+        mutations — the caller has no dim context and cross-cube dim refs
+        make exact scoping unreliable; over-inclusive, r2/D5). ``dim_id``
+        scopes to cubes using that dimension (rename call sites keep
+        their semantics — r4/D7).
+
+        ANCE/DESC/PARE/CHIL/PEER/SIBL depend on outline structure;
+        POS/POSMAX, positional lookups, ``..`` ranges, seq keywords and
+        %DET/%AGG selectors depend on item order/classification — any of
+        them can produce stale cells after a structure change even though
+        their rule cells are plain ``cell::`` nodes unreachable from the
+        slice/func seed set.
         """
         if not self._dep_tracking_enabled:
             self._cell_cache.clear()
             return
-        
-        # Find all cubes that use this dimension
-        affected_cubes = [c for c in self._ws.cubes.values() if dim_id in c.dimension_ids]
-        if not affected_cubes:
-            return
-        
-        # Invalidate all hierarchy rules in affected cubes
-        for cube in affected_cubes:
-            for rid, r in self._ws.rules.items():
-                if r.cube_id != cube.id:
-                    continue
-                if r.is_anchored and r.addr_mask is not None and self._rule_has_hierarchy_funcs(r.expression):
-                    self._invalidate_cell_node(r.cube_id, r.addr_mask)
 
-            # Check rules - if any rule has hierarchy funcs, invalidate whole cube
-            for rid, r in self._ws.rules.items():
-                if r.cube_id == cube.id and self._rule_has_hierarchy_funcs(r.expression):
-                    self._invalidate_cube(cube.id)
-                    break
+        cube_ids: set[str] = set()
+        for r in self._ws.rules.values():
+            if r.cube_id in cube_ids:
+                continue
+            if dim_id is not None:
+                cube = self._ws.cubes.get(r.cube_id)
+                if cube is None or dim_id not in cube.dimension_ids:
+                    continue
+            if self._rule_has_order_sensitive_funcs(r):
+                cube_ids.add(r.cube_id)
+        for cube_id in cube_ids:
+            self._invalidate_cube(cube_id)
 
     def _invalidate_all_rule_cells(self) -> None:
         """Mark all rule cells in all cubes as dirty.
@@ -1471,18 +2531,28 @@ class _EngineCore:
                     self._dep_graph.mark_dirty(node.key)
 
             if mode == "legacy_serial":
-                return self._legacy_serial_recompute(max_nodes=max_nodes)
+                processed = self._legacy_serial_recompute(max_nodes=max_nodes)
             elif mode == "parallel_forced":
-                return self._frontier_parallel_forced(max_nodes=max_nodes)
+                processed = self._frontier_parallel_forced(max_nodes=max_nodes)
             elif self._multithread_recompute_enabled:
-                processed_parallel = self._recompute_dirty_nodes_parallel(max_nodes=max_nodes)
-                if processed_parallel > 0:
-                    return processed_parallel
-                # MT path returned 0 (e.g. XLS_OFFSET) — fall through to serial
-                return self._frontier_serial_recompute(max_nodes=max_nodes)
+                processed = self._recompute_dirty_nodes_parallel(max_nodes=max_nodes)
+                if processed <= 0:
+                    # MT path returned 0 (e.g. XLS_OFFSET) — fall through to serial
+                    processed = self._frontier_serial_recompute(max_nodes=max_nodes)
+            else:
+                # Default when MT disabled: canonical serial frontier loop
+                processed = self._frontier_serial_recompute(max_nodes=max_nodes)
 
-            # Default when MT disabled: canonical serial frontier loop
-            return self._frontier_serial_recompute(max_nodes=max_nodes)
+            if processed == 0 and not self._tracked_nodes:
+                # Cold-start via the incremental path: a freshly loaded
+                # workspace has an empty dependency graph, so no dirty
+                # frontier exists — yet rule-covered cells may be absent
+                # from cube.data (error values are skipped at load per
+                # c-02 "will recalculate on load"; computed cells are not
+                # persisted at all when persist_calculated_values=false).
+                # Materialize them as recalculate_all's Phase 3 does.
+                processed = self._bootstrap_dependency_graph(only_missing=True)
+            return processed
         finally:
             self._recomputing = False
             self._dep_tracking_enabled = old_tracking
@@ -2472,11 +3542,9 @@ class _EngineCore:
         out: list[tuple[Cube, tuple[str, ...]]] = []
         for state in addr_states:
             final = list(state)
-            for idx, dim_id in enumerate(target_cube.dimension_ids):
-                if idx < len(final) and final[idx] is None:
-                    dim = self._ws.dimensions.get(dim_id)
-                    if dim and dim.items:
-                        final[idx] = dim.items[0].id
+            # Unresolvable slots stay None — trace/dep extraction registers
+            # the dims that do resolve and skips the address; the eval error
+            # is the loud part.
             if any(part is None for part in final):
                 continue
             out.append((target_cube, tuple(final)))
@@ -2755,6 +3823,9 @@ class _EngineCore:
                 if mask is not None and idx < len(mask):
                     token = mask[idx]
                     if token and token != "*":
+                        if is_selector_token(token):
+                            axes.append(self._ws.selector_item_ids(dim_id, token))
+                            continue
                         axes.append([token])
                         continue
                 axes.append(list(items))
@@ -3020,10 +4091,13 @@ class _EngineCore:
                     expression = self._normalize_expression(rule.expression)
                 elif curr_cube.get(curr_addr) is None:
                     source = "empty"
-            if curr_cube.is_user_override(curr_addr):
-                # A hard value wins over any dormant rule — same taxonomy as
+            if curr_cube.is_user_override(curr_addr) and rule is not None:
+                # A hard value wins over a dormant rule — same taxonomy as
                 # resolve_cell_meta. The expression is kept for display but its
                 # precedents never ran, so they are not expanded below.
+                # A hardcoded cell with NO covering rule stays "input":
+                # `override` means "written hardnumber masking a live rule",
+                # not merely "user wrote a value".
                 source = "override"
 
             precedents: list[str] = []
@@ -3181,9 +4255,10 @@ class _EngineCore:
                     expression = self._normalize_expression(rule.expression)
                 elif curr_cube.get(curr_addr) is None:
                     source = "empty"
-            if curr_cube.is_user_override(curr_addr):
-                # A hard value wins over any dormant rule — an override cannot
+            if curr_cube.is_user_override(curr_addr) and rule is not None:
+                # A hard value wins over a dormant rule — an override cannot
                 # take part in a cycle, so its precedents are not expanded.
+                # A hardcoded cell with NO covering rule stays "input".
                 source = "override"
 
             node_meta[key] = {
@@ -3315,6 +4390,7 @@ class _EngineCore:
         }
 
     def create_dimension(self, name: str, dim_type: str = "set") -> Dimension:
+        _reject_reserved_name(name, "dimension name")
         # Check for duplicate dimension names (case-insensitive, trimmed)
         name_clean = name.strip().casefold()
         for existing_dim in self._ws.dimensions.values():
@@ -3330,6 +4406,7 @@ class _EngineCore:
         return dim
 
     def create_cube(self, name: str, dimension_ids: list[str]) -> Cube:
+        _reject_reserved_name(name, "cube name")
         if not dimension_ids:
             raise ValueError("Cube must have at least one dimension")
         # Check for duplicate cube names (case-insensitive, trimmed)
@@ -3350,6 +4427,15 @@ class _EngineCore:
         for did in dimension_ids:
             if did not in self._ws.dimensions:
                 raise KeyError(f"Unknown dimension id {did}")
+        # Invariant R11: every cube-referenced dimension must have at
+        # least one item — an empty dimension gives the cube a
+        # zero-cardinality address space.
+        for did in dimension_ids:
+            d = self._ws.dimensions[did]
+            if did != "@" and not d.items:
+                raise ValueError(
+                    f"Cannot create cube '{name}': dimension '{d.name}' "
+                    "has no items (add items first)")
         cube = Cube.create(name.strip(), dimension_ids)
         self._ws.add_cube(cube)
         self._publish_event(EVENT_CUBE_CREATED, {
@@ -3460,6 +4546,10 @@ class _EngineCore:
         cube = self._ws.cubes.get(cube_id)
         if cube is None:
             return False
+        # D12/D13 — poison the cube slot of every referencing ref *first*
+        # (top-down marking): refs keep their original pairs as evidence —
+        # `Cube::[Dim.Item]` → `#REF!::[Dim.Item]`.
+        self._poison_refs_in_rules("cube", cube.name)
         # Remove the cube's rules first — orphaned rules keep a dead cube_id and
         # crash dependent scans (require_cube_by_id) and pollute workspace_rules.
         for rid in [rid for rid, r in self._ws.rules.items() if r.cube_id == cube_id]:
@@ -3480,13 +4570,22 @@ class _EngineCore:
 
     def delete_dimension(self, dim_id: str) -> bool:
         """Delete a dimension, detaching it from all cubes and views first."""
+        if dim_id == "@":
+            raise ValueError(
+                "Cannot delete the '@' technical dimension — every cube "
+                "requires the channel dimension")
         dim = self._ws.dimensions.get(dim_id)
         if dim is None:
             return False
-        # Detach from all cubes that use it
+        # Detach from all cubes that use it — each detach poisons pairs in
+        # refs to that cube (`Cube::[#REF!.Item]`); already-marked pairs are
+        # frozen (D13).
         for cube in list(self._ws.cubes.values()):
             if dim_id in cube.dimension_ids:
                 self.detach_dimension_from_cube(cube.id, dim_id)
+        # D12 — the dim is gone globally: every remaining pair naming it (in
+        # refs to other cubes) gets the dim-slot marker; item names survive.
+        self._poison_refs_in_rules("dim", dim.name)
         # Remove from all views
         affected_view_ids = []
         for view in self._ws.views.values():
@@ -3503,6 +4602,7 @@ class _EngineCore:
         return True
 
     def _add_dimension_item(self, dim_id: str, name: str, position: str = "append") -> DimensionItem:
+        _reject_reserved_name(name, "item name")
         dim = self.require_dimension_by_id(dim_id)
 
         # Save old column keys for views that use this dimension on the column axis
@@ -3556,6 +4656,7 @@ class _EngineCore:
         created: list[DimensionItem] = []
         affected_dims: set[str] = set()
         for dim_id, name, position in items:
+            _reject_reserved_name(name, "item name")
             dim = self.require_dimension_by_id(dim_id)
             item = dim.add_item(name, position=position)
             created.append(item)
@@ -4183,6 +5284,10 @@ class _EngineCore:
         if deleted_group_label:
             self._mark_deleted_group_in_all_rules(dim.name, deleted_group_label)
 
+        # Deleting a group drops its AGGREG_OF edges and orphans its
+        # aggregate items (reclassified detail): %AGG/%DET selections change.
+        self._invalidate_slice_dependent_rules()
+
     # -- Wrappers (convenience for GUI callers) --
 
     def move_items_to_group(self, dim_id: str, item_ids: list[str], group_node_id: str) -> None:
@@ -4280,9 +5385,11 @@ class _EngineCore:
 
         expr2 = explicit_pattern.sub(_repl_explicit, expr)
 
-        # Bare contextual item references: OldItem
+        # Bare contextual item references: OldItem. The lookbehind also
+        # excludes a preceding '.'/':' so refs into *other* dims
+        # (`OtherDim.OldItem`) survive — matching zig's precededByRefSep.
         bare_pattern = re.compile(
-            rf"(?<![A-Za-z0-9_]){item_pat}(?![A-Za-z0-9_])",
+            rf"(?<![A-Za-z0-9_.:]){item_pat}(?![A-Za-z0-9_])",
             re.IGNORECASE,
         )
         expr2 = bare_pattern.sub(new_item_name, expr2)
@@ -4320,6 +5427,7 @@ class _EngineCore:
                     targets=r.targets,
                     is_anchored=r.is_anchored,
                 )
+                self._relink_rule_tombstones(rid)
         for rid, r in list(self._ws.rules.items()):
             expr = r.expression
             new_expr = self._rename_dimension_in_expression(expr, old_name, new_name)
@@ -4330,6 +5438,7 @@ class _EngineCore:
                     expression=new_expr,
                     addr_mask=r.addr_mask,
                 )
+                self._relink_rule_tombstones(rid)
         self._cell_cache.clear()
 
     def _rename_dimension_item_in_all_rules(
@@ -4375,6 +5484,7 @@ class _EngineCore:
                     targets=new_targets,
                     is_anchored=r.is_anchored,
                 )
+                self._relink_rule_tombstones(rid)
                 updated_count += 1
         _DEBUG_ENGINE and print(f"DEBUG rule_rename: Updated {updated_count} anchored rules for {dim_name}.{old_item_name} -> {new_item_name}")
         for rid, r in list(self._ws.rules.items()):
@@ -4390,6 +5500,7 @@ class _EngineCore:
                     targets=new_targets,
                     is_anchored=r.is_anchored,
                 )
+                self._relink_rule_tombstones(rid)
         self._cell_cache.clear()
 
     def _rename_cube_in_all_rules(self, old_name: str, new_name: str) -> None:
@@ -4409,6 +5520,7 @@ class _EngineCore:
                     targets=r.targets,
                     is_anchored=r.is_anchored,
                 )
+                self._relink_rule_tombstones(rid)
         for rid, r in list(self._ws.rules.items()):
             expr = r.expression
             new_expr = self._rename_cube_prefix_in_expression(expr, old_name, new_name)
@@ -4419,9 +5531,11 @@ class _EngineCore:
                     expression=new_expr,
                     addr_mask=r.addr_mask,
                 )
+                self._relink_rule_tombstones(rid)
         self._cell_cache.clear()
 
     def rename_dimension(self, dim_id: str, new_name: str) -> None:
+        _reject_reserved_name(new_name, "dimension name")
         dim = self.require_dimension_by_id(dim_id)
         new_name = new_name.strip()
         if not new_name or dim.name == new_name:
@@ -4452,6 +5566,7 @@ class _EngineCore:
         rule and rule expressions.
         """
 
+        _reject_reserved_name(new_name, "item name")
         dim = self.require_dimension_by_id(dim_id)
         new_name = new_name.strip()
         if not new_name:
@@ -4498,7 +5613,7 @@ class _EngineCore:
 
             self._rename_dimension_item_in_all_rules(dim.name, old_item_name, new_name)
             self._function_cache.clear()
-            self._invalidate_hierarchy_rules_for_dim(dim_id)
+            self._invalidate_order_sensitive_cubes(dim_id)
             if hasattr(self, '_invalidate_view_model'):
                 self._invalidate_view_model()
             if self._on_dimension_item_renamed is not None:
@@ -4558,7 +5673,7 @@ class _EngineCore:
         # Update rules using the same logic as dimension item renames
         self._rename_dimension_item_in_all_rules(dim.name, old_label, new_label)
         # Invalidate hierarchy rules that may reference this group
-        self._invalidate_hierarchy_rules_for_dim(dim_id)
+        self._invalidate_order_sensitive_cubes(dim_id)
 
     def rename_group_node(self, dim_id: str, node_id: str, new_label: str) -> None:
         """Rename a GROUP node in the graph and update all rule references.
@@ -4592,7 +5707,7 @@ class _EngineCore:
 
         # Update rule references that use the old label
         self._rename_dimension_item_in_all_rules(dim.name, old_label, new_label)
-        self._invalidate_hierarchy_rules_for_dim(dim_id)
+        self._invalidate_order_sensitive_cubes(dim_id)
         if hasattr(self, '_invalidate_view_model'):
             self._invalidate_view_model()
 
@@ -4785,6 +5900,11 @@ class _EngineCore:
         # Invalidate cache so next read rebuilds from graph
         dim.invalidate_outline_cache()
 
+        # Creating an aggregate item adds a dim.items member *and* an
+        # AGGREG_OF edge: Month.* slices grow, and %DET/%AGG classification
+        # changes. Mark slice dependents dirty (plan-20261211-0930--01 r5-A1).
+        self._invalidate_slice_dependent_rules()
+
         return AddAggregateItemResult(
             item_id=item.id,
             item_name=item.name,
@@ -4794,6 +5914,7 @@ class _EngineCore:
         )
 
     def rename_cube(self, cube_id: str, new_name: str) -> None:
+        _reject_reserved_name(new_name, "cube name")
         cube = self.require_cube_by_id(cube_id)
         new_name = new_name.strip()
         if not new_name or cube.name == new_name:
@@ -4802,12 +5923,83 @@ class _EngineCore:
         cube.name = new_name
         self._rename_cube_in_all_rules(old_name, new_name)
 
+    def _classify_attach_ref(
+        self,
+        span: _RefSpan,
+        expr: str,
+        cube: Cube,
+        new_dim: Dimension,
+        rule_cube: Cube,
+    ) -> str | None:
+        """D2 classification of one ref literal for an attach operation.
+        Returns None when the ref does not target the attached cube."""
+        if span.cube_name is None or span.cube_name.strip().lower() != cube.name.lower():
+            return None
+        if span.dynamic:
+            return "dynamic"
+        new_lower = new_dim.name.lower()
+        # (a) the new dim is named in the ref's pairs — an explicit pair or a
+        # marker pair both count (D5: poison counts as specified).
+        if any(dn.strip().lower() == new_lower for dn, _ in span.pairs):
+            return "named"
+        # `*.Item` inference — the item's owning dim counts as named;
+        # ambiguous inference lands in `dynamic` (never rewritten).
+        for dn, it in span.pairs:
+            if dn.strip() == "*" and it.strip() not in ("*", ""):
+                owners = {
+                    d.name.lower()
+                    for d in self._ws.dimensions.values()
+                    if any(i.name.lower() == it.strip().lower() for i in d.items)
+                }
+                if owners == {new_lower}:
+                    return "named"
+                if len(owners) > 1:
+                    return "dynamic"
+        # (b) the new dim is shared with the rule's own cube — context resolves it.
+        if new_dim.id in rule_cube.dimension_ids:
+            return "context"
+        # (c) aggregate-expansion position — wildcard semantics by design.
+        if _enclosing_call_name(expr, span.start) in _AGGREGATE_CALLS:
+            return "aggregate"
+        if any(".." in it for _, it in span.pairs):
+            return "aggregate"
+        if any(it.strip() == "*" for _, it in span.pairs):
+            return "aggregate"
+        # (d) scalar position, unresolvable.
+        return "unresolvable"
+
+    def analyze_attach_impact(self, cube_id: str, dim_id: str) -> dict[str, Any]:
+        """Impact scan for ``attach_dimension_to_cube``: D2-classifies every
+        RHS ref naming the cube across all rules."""
+        cube = self.require_cube_by_id(cube_id)
+        dim = self.require_dimension_by_id(dim_id)
+        refs: list[dict[str, Any]] = []
+        counts = {"named": 0, "context": 0, "aggregate": 0, "dynamic": 0, "unresolvable": 0}
+        for rule in self._ws.rules.values():
+            rule_cube = self.find_cube_by_id(rule.cube_id)
+            if rule_cube is None:
+                continue
+            expr = self._normalize_expression(rule.expression)
+            for span in _scan_ref_literals(expr):
+                cls = self._classify_attach_ref(span, expr, cube, dim, rule_cube)
+                if cls is None:
+                    continue
+                counts[cls] += 1
+                refs.append({
+                    "rule_id": rule.id,
+                    "ref_text": span.raw,
+                    "class": cls,
+                    "unresolvable_dims": [dim.name] if cls == "unresolvable" else [],
+                })
+        return {"refs": refs, "counts": counts}
+
     def attach_dimension_to_cube(
         self,
         cube_id: str,
         dim_id: str,
         default_item_id: str | None = None,
-    ) -> None:
+        ref_resolution: str | None = None,
+    ) -> dict[str, Any]:
         cube = self.require_cube_by_id(cube_id)
         if dim_id in cube.dimension_ids:
             dim = self.require_dimension_by_id(dim_id)
@@ -4852,8 +6044,104 @@ class _EngineCore:
         if default_item_id not in {it.id for it in dim.items}:
             raise KeyError(default_item_id)
 
+        if ref_resolution is not None and ref_resolution not in ("pin", "mark", "leave"):
+            raise ValueError(
+                f"ref_resolution must be 'pin' | 'mark' | 'leave', got {ref_resolution!r}"
+            )
+
+        # D2/D3 — impact scan + refusal: unresolvable scalar refs require an
+        # explicit resolution mode; the impact payload rides on the error.
+        refs_rewritten = refs_marked = 0
+        rewrites: dict[str, str] = {}
+        unresolvable: list[tuple[str, _RefSpan, str]] = []
+        for rule in self._ws.rules.values():
+            rule_cube = self.find_cube_by_id(rule.cube_id)
+            if rule_cube is None:
+                continue
+            expr = self._normalize_expression(rule.expression)
+            for span in _scan_ref_literals(expr):
+                if self._classify_attach_ref(span, expr, cube, dim, rule_cube) == "unresolvable":
+                    unresolvable.append((rule.id, span, expr))
+        if unresolvable and ref_resolution is None:
+            raise AttachRefResolutionRequired(
+                f"attach_dimension_to_cube: {len(unresolvable)} RHS reference(s) "
+                f"to {cube.name!r} leave new dimension {dim.name!r} unresolvable "
+                "— pass ref_resolution: 'pin' | 'mark' | 'leave'",
+                self.analyze_attach_impact(cube_id, dim_id),
+            )
+        if ref_resolution in ("pin", "mark") and unresolvable:
+            landing_item = next(it for it in dim.items if it.id == default_item_id)
+            new_item_text = landing_item.name if ref_resolution == "pin" else REF_MARKER
+            by_rule: dict[str, list[tuple[_RefSpan, str]]] = {}
+            exprs: dict[str, str] = {}
+            for rule_id, span, expr in unresolvable:
+                exprs[rule_id] = expr
+                by_rule.setdefault(rule_id, []).append(
+                    (span, f":{dim.name}.{new_item_text}")
+                )
+            for rule_id, edits in by_rule.items():
+                rewrites[rule_id] = _splice_refs(exprs[rule_id], edits)
+            if ref_resolution == "pin":
+                refs_rewritten = len(unresolvable)
+            else:
+                refs_marked = len(unresolvable)
+
         # Append the dimension at the end to keep existing addresses stable.
         cube.dimension_ids.append(dim_id)
+
+        # Apply RHS ref rewrites (pin/mark) — inside the same operation so the
+        # transaction restores expression text on undo (D7).
+        for rule_id, new_expr in rewrites.items():
+            r = self._ws.rules.get(rule_id)
+            if r is None:
+                continue
+            self._ws.rules[rule_id] = type(r)(
+                id=r.id,
+                cube_id=r.cube_id,
+                expression=new_expr,
+                addr_mask=r.addr_mask,
+                targets=r.targets,
+                is_anchored=r.is_anchored,
+            )
+        if ref_resolution in ("pin", "mark") and unresolvable:
+            # Carry existing tombstone sites through the pin/mark insertions
+            # and (mark only) record sites for the `Dim.#REF!` markers just
+            # written — marker sits at insert_pos + len(":{dim}.").
+            ins_len = len(dim.name) + 2 + (
+                len(REF_MARKER) if ref_resolution == "mark" else len(landing_item.name)
+            )
+            mark_sites: list[tuple[str, int]] = []
+            for rule_id, edits in by_rule.items():
+                expr_orig = exprs[rule_id]
+                new_expr = rewrites[rule_id]
+                old_sites: list[list] = []
+                for _t in self._ws.tombstones:
+                    for _idx, _s in enumerate(_t.get("sites", [])):
+                        if _s[0] == rule_id:
+                            old_sites.append([
+                                _t, _idx,
+                                len(expr_orig.encode("utf-8")[: _s[1]].decode("utf-8", errors="ignore")),
+                            ])
+                marks: list[int] = []
+                for span, _ins in sorted(edits, key=lambda e: e[0].start, reverse=True):
+                    ip = span.end - 1 if (span.bracketed and span.raw.endswith("]")) else span.end
+                    marks = [m + ins_len if m >= ip else m for m in marks]
+                    for os_ in old_sites:
+                        if os_[2] >= ip:
+                            os_[2] += ins_len
+                    if ref_resolution == "mark":
+                        marks.append(ip + len(dim.name) + 2)
+                for _t, _idx, _cpos in old_sites:
+                    _t["sites"][_idx] = [rule_id, len(new_expr[:_cpos].encode("utf-8"))]
+                mark_sites.extend(
+                    (rule_id, len(new_expr[:m].encode("utf-8"))) for m in marks
+                )
+            if mark_sites:
+                _tombstones.record_tombstone(
+                    self._ws, "item", f"{dim.name}.{REF_MARKER}",
+                    f"unresolved item on '{dim.name}' (attach — pick a member)",
+                    mark_sites,
+                )
 
         # Ensure every view on this cube includes the new dimension. If the view
         # does not already use the dimension on rows or columns, place it on the
@@ -4864,37 +6152,36 @@ class _EngineCore:
             if dim_id in view.row_dim_ids or dim_id in view.col_dim_ids or dim_id in view.page_dim_ids:
                 continue
             view.page_dim_ids.append(dim_id)
-            view.page_selections[dim_id] = default_item_id
+            # D14: an unselected page chip resolves the *live* first item —
+            # seed a selection only when the wire caller picked a non-first
+            # landing item (the page should show where data actually landed).
+            if default_item_id != dim.items[0].id:
+                view.page_selections[dim_id] = default_item_id
             self._publish_event(EVENT_VIEW_LAYOUT_CHANGED, {
                 "view_id": view.id,
                 "cube_id": view.cube_id,
             })
 
-        # Migrate sparse data: only set for DEFAULT (first) item of new dimension
-        # Data values should only appear at the default intersection, not replicated
+        # Migrate sparse data onto the landing item — D1: the resolved
+        # default_item_id is the single constant for cells, masks, pages
+        # and ref pins.
         if cube.data:
             new_data: dict[tuple[str, ...], Any] = {}
-            dim = self._ws.dimensions[dim_id]
-            default_item_id = dim.items[0].id if dim.items else ""
             for addr, v in cube.data.items():
-                # Only add data for the default item, not all items
+                # Only add data for the landing item, not all items
                 new_addr = tuple(addr) + (default_item_id,)
                 new_data[new_addr] = v
             cube.data = new_data
 
-        # Migrate user_override_addrs: only set for DEFAULT (first) item of new dimension
-        # Hardcoded values should only appear at the default intersection, not all items
+        # Migrate user_override_addrs onto the landing item.
         if cube.user_override_addrs:
             new_overrides: set[tuple[str, ...]] = set()
-            dim = self._ws.dimensions[dim_id]
-            default_item_id = dim.items[0].id if dim.items else ""
             for addr in cube.user_override_addrs:
-                # Only add override for the default item, not all items
+                # Only add override for the landing item, not all items
                 new_overrides.add(tuple(addr) + (default_item_id,))
             cube.user_override_addrs = new_overrides
 
         # Migrate anchored rules for this cube similarly.
-        dim = self._ws.dimensions.get(dim_id)
         for rid, r in list(self._ws.rules.items()):
             if not r.is_anchored or r.cube_id != cube_id:
                 continue
@@ -4924,58 +6211,233 @@ class _EngineCore:
         self._cell_cache.clear()
         self._bootstrap_dependency_graph(only_missing=True)
 
-    def analyze_detach_dimension_from_cube(self, cube_id: str, dim_id: str) -> dict[str, Any]:
-        """Analyze the impact of detaching a dimension from a cube.
-
-        Returns counts of data cells, anchored rules, and rules that will be affected.
-        """
-        cube = self.require_cube_by_id(cube_id)
-        if dim_id not in cube.dimension_ids:
-            return {"data_cells": 0, "anchored_rules": 0, "rules": 0}
-
-        dim_slot = cube.dimension_ids.index(dim_id)
-
-        # Count data cells that have this dimension
-        data_cells = sum(
-            1 for addr in cube.data.keys()
-            if len(addr) > dim_slot
-        )
-
-        # Count anchored rules that reference this dimension slot
-        anchored_rules = 0
-        for rid, r in self._ws.rules.items():
-            if r.cube_id != cube_id:
-                continue
-            if not r.is_anchored or r.addr_mask is None:
-                continue
-            if len(r.addr_mask) > dim_slot:
-                anchored_rules += 1
-        
-        # Count rules that target this dimension
-        rules = 0
-        for rid, r in self._ws.rules.items():
-            if r.cube_id != cube_id:
-                continue
-            # Check if this rule's target involves this dimension
-            for target_dim_id, _ in (r.targets or []):
-                if target_dim_id == dim_id:
-                    rules += 1
-                    break
-        
         return {
-            "data_cells": data_cells,
-            "anchored_rules": anchored_rules,
-            "rules": rules,
+            "refs_rewritten": refs_rewritten,
+            "refs_marked": refs_marked,
+            "refs_untouched": len(unresolvable) - refs_rewritten - refs_marked,
         }
 
-    def detach_dimension_from_cube(self, cube_id: str, dim_id: str) -> None:
-        """Detach a dimension from a specific cube, deleting all associated data."""
+    def analyze_detach_dimension_from_cube(self, cube_id: str, dim_id: str, retain_item: str | None = None) -> dict[str, Any]:
+        """Analyze the impact of detaching a dimension from a cube.
+
+        ``retain_item`` mirrors ``detach_dimension_from_cube``: the cell
+        counts split into retained/purged/collided by simulating the same
+        transform on copies (preview == result).
+        """
+        zeroed = {
+            "attached": False, "data_cells": 0, "cells_retained": 0,
+            "cells_purged": 0, "cells_collided": 0, "anchored_rules": 0,
+            "rules": 0, "rules_dropped_count": 0, "total_rules": 0,
+        }
         cube = self.require_cube_by_id(cube_id)
         if dim_id not in cube.dimension_ids:
-            return
-        
+            return zeroed
+
+        dim_slot = cube.dimension_ids.index(dim_id)
+        old_arity = len(cube.dimension_ids)
+
+        if retain_item is None:
+            cells_retained = cells_collided = 0
+            union_keys = set(cube.data) | set(cube.user_override_addrs) | set(cube.base_values)
+            cells_purged = sum(1 for a in union_keys if len(a) > dim_slot)
+        else:
+            retain_match = self._detach_retain_tokens(dim_id, retain_item)
+            cells_retained, cells_purged, cells_collided = self._detach_retain_counts(
+                cube, idx=dim_slot, old_arity=old_arity,
+                channel_at_zero=cube.dimension_ids[0] == "@",
+                retain_match=retain_match, mutate=False,
+            )
+
+        # data_cells: historical field — cells reaching the slot.
+        data_cells = sum(1 for addr in cube.data.keys() if len(addr) > dim_slot)
+
+        anchored_rules = 0
+        rules = 0
+        rules_dropped_count = 0
+        total_rules = 0
+        dim = self._ws.dimensions.get(dim_id)
+        new_arity = old_arity - 1
+        channel_at_zero = cube.dimension_ids[0] == "@"
+        for rid, r in self._ws.rules.items():
+            if r.cube_id != cube_id:
+                continue
+            total_rules += 1
+            if r.is_anchored and r.addr_mask is not None and len(r.addr_mask) > dim_slot:
+                anchored_rules += 1
+            if retain_item is not None and r.addr_mask:
+                if len(r.addr_mask) == old_arity:
+                    drop = dim_slot
+                elif channel_at_zero and len(r.addr_mask) == new_arity and dim_slot > 0:
+                    drop = dim_slot - 1
+                else:
+                    drop = None
+                if drop is not None and r.addr_mask[drop] is not None \
+                        and r.addr_mask[drop] not in retain_match:
+                    rules_dropped_count += 1
+            for target_dim_name, _ in (r.targets or []):
+                if dim is not None and dim.name and target_dim_name.lower() == dim.name.lower():
+                    rules += 1
+                    break
+
+        return {
+            "attached": True,
+            "dim_position": dim_slot,
+            "data_cells": data_cells,
+            "cells_retained": cells_retained,
+            "cells_purged": cells_purged,
+            "cells_collided": cells_collided,
+            "anchored_rules": anchored_rules,
+            "rules": rules,
+            "rules_dropped_count": rules_dropped_count,
+            "total_rules": total_rules,
+        }
+
+    def _detach_retain_tokens(self, dim_id, retain_item):
+        """Match tokens for the retained coordinate: the item id AND its
+        name — addr-key parts are stored verbatim (id- or name-keyed
+        depending on the write path; zig mirror keys hold names)."""
+        tokens = {retain_item}
+        dim = self._ws.dimensions.get(dim_id)
+        if dim is not None:
+            for it in dim.items:
+                if it.id == retain_item:
+                    tokens.add(it.name)
+        return tokens
+
+    @staticmethod
+    def _detach_retain_plan(keys, *, idx, old_arity, channel_at_zero, retain_match, at_value):
+        """Classify stored addrs for a slice-retaining detach (plan-06).
+
+        The detached coordinate's index is arity-relative: read
+        normalization prepends ``at_value`` to any key shorter than the
+        cube arity, so a short key is @-omitted and its parts map to
+        ``dimension_ids[1:]`` — coordinate at ``idx - 1``.
+
+        Returns ``(purged, writes)`` where ``writes`` is
+        ``[(new_addr, old_addr)]`` ordered full-arity sources first —
+        the deterministic winner for cross-arity collisions (r9-R8:
+        post-drop keys are re-canonicalized by restoring the channel
+        item before they collide).
+        """
+        purged, survivors, full_writes, short_writes = [], [], {}, {}
+        for addr in keys:
+            n = len(addr)
+            if n >= old_arity:
+                ci = idx
+            elif channel_at_zero:
+                ci = idx - 1 if n >= idx else None
+            else:
+                ci = idx if n > idx else None
+            if ci is None:
+                survivors.append(addr)  # doesn't reach the detached coordinate
+                continue
+            if addr[ci] not in retain_match:
+                purged.append(addr)
+                continue
+            dropped = addr[:ci] + addr[ci + 1:]
+            if n < old_arity:
+                # @-omitted source stays @-omitted after the drop —
+                # re-canonicalize by restoring the channel item.
+                if channel_at_zero:
+                    dropped = (at_value,) + dropped
+                short_writes[dropped] = addr
+            else:
+                full_writes[dropped] = addr
+        # Survivors are @-omitted short keys — under the NEW cube their
+        # canonical form may alias a retained write (r6-R1's real collision
+        # space). The retained slice wins: they are removed and counted.
+        written_keys = set(full_writes) | set(short_writes)
+        collided_survivors = [
+            s for s in survivors
+            if (((at_value,) + s) if channel_at_zero else s) in written_keys
+        ]
+        return purged, list(full_writes.items()) + list(short_writes.items()), collided_survivors
+
+    @staticmethod
+    def _detach_apply_plan(store: dict, purged, writes, collided_survivors=()):
+        """Apply a retain plan to an addr-keyed dict; returns
+        ``(kept, removed_count, collided)``. Retained writes overwrite
+        surviving keys (r6-R1); rewrite-vs-rewrite collisions are
+        first-writer wins. Runs on a copy for analyze (preview == result).
+        """
+        moves = [(n, store[o]) for n, o in writes]
+        for a in purged:
+            store.pop(a, None)
+        for a in collided_survivors:
+            store.pop(a, None)
+        for _, o in writes:
+            store.pop(o, None)
+        written: set = set()
+        skipped = 0
+        for new_addr, value in moves:
+            if new_addr in written:
+                skipped += 1
+                continue
+            store[new_addr] = value
+            written.add(new_addr)
+        return len(moves) - skipped, len(purged), skipped
+
+    def _detach_retain_counts(self, cube, *, idx, old_arity, channel_at_zero,
+                              retain_match, mutate):
+        """Slice-retention cell transform + counts (plan-06).
+
+        Counts are over the UNION of the cube's addr-keyed stores
+        (data ∪ user_override_addrs ∪ base_values) so overriden addrs
+        aren't double-counted — and to match the zig mirror maps. With
+        ``mutate`` the plan is applied to each store (a store without the
+        source addr just doesn't receive the write).
+        """
+        all_keys = set(cube.data) | set(cube.user_override_addrs) | set(cube.base_values)
+        purged, writes, collided_survivors = self._detach_retain_plan(
+            list(all_keys), idx=idx, old_arity=old_arity,
+            channel_at_zero=channel_at_zero, retain_match=retain_match,
+            at_value=CHANNEL_TO_AT_ID["value"],
+        )
+        union = {a: None for a in all_keys}
+        kept, _, skipped = self._detach_apply_plan(union, purged, writes, collided_survivors)
+        coll = skipped + len(collided_survivors)
+        if mutate:
+            for store in (cube.data, cube.base_values):
+                self._detach_apply_plan(
+                    store,
+                    [a for a in purged if a in store],
+                    [(n, o) for n, o in writes if o in store],
+                    [a for a in collided_survivors if a in store],
+                )
+            ov = {a: None for a in cube.user_override_addrs}
+            self._detach_apply_plan(
+                ov,
+                [a for a in purged if a in ov],
+                [(n, o) for n, o in writes if o in ov],
+                [a for a in collided_survivors if a in ov],
+            )
+            cube.user_override_addrs = set(ov.keys())
+        return kept, len(purged), coll
+
+    def detach_dimension_from_cube(self, cube_id: str, dim_id: str, retain_item: str | None = None) -> dict[str, Any]:
+        """Detach a dimension from a specific cube.
+
+        ``retain_item`` (item id) keeps the slice ``C'(x) = C(x, retain_item)``:
+        only cells whose detached coordinate equals it survive, with the
+        coordinate removed from their address. ``None`` is the legacy
+        purge-all behaviour. Returns impact counts for the caller/RPC reply.
+        """
+        if dim_id == "@":
+            raise ValueError(
+                "Cannot detach the '@' channel dimension — every cube "
+                "requires it (zig parity: SystemDimensionNotDetachable)")
+        cube = self.require_cube_by_id(cube_id)
+        if dim_id not in cube.dimension_ids:
+            return {}
+
         # Get dimension info early for later use
         dim = self._ws.dimensions.get(dim_id)
+        retain_match = None
+        if retain_item is not None:
+            item_ids = {i.id for i in dim.items} if dim is not None else set()
+            if retain_item not in item_ids:
+                raise ValueError(f"Item '{retain_item}' not found in dimension '{dim_id}'")
+            retain_match = self._detach_retain_tokens(dim_id, retain_item)
 
         # Debug: check user_override_addrs state
 
@@ -5008,17 +6470,31 @@ class _EngineCore:
                 )
         idx = cube.dimension_ids.index(dim_id)
         removed_dim_id = dim_id  # Save for later use in rule updates
+        old_arity = len(cube.dimension_ids)
         cube.dimension_ids.pop(idx)
+        new_arity = old_arity - 1
+        channel_at_zero = new_arity > 0 and cube.dimension_ids[0] == "@"
 
-        # Delete all data cells that reference the detached dimension
-        # This is like deleting the dimension globally, but only for this cube
-        if cube.data:
-            prev_count = len(cube.data)
-            # Keep only addresses that DON'T have the detached dimension (shorter addresses)
-            cube.data = {
-                addr: v for addr, v in cube.data.items()
-                if len(addr) <= idx  # Only keep addresses shorter than detached dim position
-            }
+        cells_retained = 0
+        cells_purged = 0
+        cells_collided = 0
+
+        if retain_item is None:
+            # Legacy purge-all: drop every stored addr reaching the slot, on
+            # all three addr-keyed stores (data / overrides / base_values).
+            union_keys = set(cube.data) | set(cube.user_override_addrs) | set(cube.base_values)
+            cells_purged = sum(1 for a in union_keys if len(a) > idx)
+            for store in (cube.data, cube.base_values):
+                for a in [a for a in store if len(a) > idx]:
+                    del store[a]
+            for a in [a for a in cube.user_override_addrs if len(a) > idx]:
+                cube.user_override_addrs.discard(a)
+        else:
+            cells_retained, cells_purged, cells_collided = self._detach_retain_counts(
+                cube, idx=idx, old_arity=old_arity,
+                channel_at_zero=channel_at_zero,
+                retain_match=retain_match, mutate=True,
+            )
 
         # Record diagnostics for anchored rules that reference the removed dimension.
         # Expression text is preserved; the evaluator surfaces CellError("#REF!")
@@ -5058,11 +6534,36 @@ class _EngineCore:
 
         # Record diagnostics for rules referencing the detached dimension and
         # update addr_mask so it stays aligned with the new cube.dimension_ids.
+        # Under retention, rules pinned (mask[dim_slot] non-None) to a
+        # non-retained item are deleted — every address they fire at is gone
+        # (r7-R4). Surviving rules lose the detached dim's entries in targets
+        # too (r7-R5 — previously left stale).
+        rules_dropped: list[str] = []
+        rules_realigned = 0
         if dim and dim.name and self._ws.rules:
             import re
             dim_pattern = rf'\b{re.escape(dim.name)}\.([A-Za-z_][A-Za-z0-9_]*)\b'
             for rid, r in list(self._ws.rules.items()):
                 if r.cube_id != cube_id:
+                    continue
+
+                # Drop index in the stored mask is arity-relative (r8-R7):
+                # an @-omitted mask (len == new arity) carries the detached
+                # entry at idx - 1; other lengths are pre-stale — untouched.
+                if r.addr_mask:
+                    if len(r.addr_mask) == old_arity:
+                        drop_idx = idx
+                    elif channel_at_zero and len(r.addr_mask) == new_arity and idx > 0:
+                        drop_idx = idx - 1
+                    else:
+                        drop_idx = None
+                else:
+                    drop_idx = None
+
+                if (retain_item is not None and drop_idx is not None
+                        and r.addr_mask[drop_idx] is not None
+                        and r.addr_mask[drop_idx] not in retain_match):
+                    rules_dropped.append(rid)
                     continue
 
                 needs_update = False
@@ -5081,11 +6582,21 @@ class _EngineCore:
                     self._add_rule_diagnostic(rid, ref, "dimension", dim.id)
 
                 # Update addr_mask to remove the detached dimension's slot.
-                if r.addr_mask and len(r.addr_mask) > idx:
+                if drop_idx is not None:
                     mask_list = list(r.addr_mask)
-                    mask_list.pop(idx)
+                    mask_list.pop(drop_idx)
                     new_addr_mask = tuple(mask_list)
                     needs_update = True
+                    rules_realigned += 1
+
+                # Strip the detached dim's entries from targets (surviving
+                # rules only — deleted rules take theirs).
+                if r.targets:
+                    stripped = [t for t in r.targets
+                                if t[0].lower() != dim.name.lower()]
+                    if len(stripped) != len(r.targets):
+                        new_targets = stripped
+                        needs_update = True
 
                 if needs_update:
                     self._ws.rules[rid] = type(r)(
@@ -5094,7 +6605,17 @@ class _EngineCore:
                         expression=r.expression,
                         addr_mask=new_addr_mask,
                         targets=new_targets,
+                        is_anchored=r.is_anchored,
                     )
+        for rid in rules_dropped:
+            self._ws.delete_rule(rid)
+
+        # D12 — poison pairs naming the detached dim in refs *to this cube*:
+        # `Cube::[DetachedDim.Item]` → `Cube::[#REF!.Item]`. Other pairs in
+        # the same ref are preserved; refs to other cubes untouched — the
+        # dim still exists there.
+        if dim and dim.name:
+            self._poison_refs_in_rules("dim", dim.name, cube_name_filter=cube.name)
 
         # Drop page selections pointing to this dimension
         for view in self._ws.views.values():
@@ -5127,7 +6648,15 @@ class _EngineCore:
         }
         self._cell_cache.clear()
 
-        print(f"[DEBUG detach_dim END] cube.data={len(cube.data)}, overrides={len(cube.user_override_addrs) if hasattr(cube, 'user_override_addrs') else 'N/A'}")
+        return {
+            "cube_id": cube_id,
+            "dim_id": dim_id,
+            "cells_retained": cells_retained,
+            "cells_purged": cells_purged,
+            "cells_collided": cells_collided,
+            "rules_dropped": rules_dropped,
+            "rules_realigned": rules_realigned,
+        }
 
     def _promote_row_to_col(self, view_id: str) -> None:
         """Drag row chip up to top-right: row dim becomes the new col; old col stays top-right.
@@ -5173,8 +6702,22 @@ class _EngineCore:
             raise KeyError(row_dimension_id)
         if col_dimension_id not in cube.dimension_ids:
             raise KeyError(col_dimension_id)
+        for lst in (view.row_dim_ids, view.col_dim_ids, view.page_dim_ids):
+            for dim_id in (row_dimension_id, col_dimension_id):
+                while dim_id in lst:
+                    lst.remove(dim_id)
+        view.page_selections.pop(row_dimension_id, None)
+        view.page_selections.pop(col_dimension_id, None)
         view.row_dim_ids = [row_dimension_id]
         view.col_dim_ids = [col_dimension_id]
+        used = set(view.row_dim_ids) | set(view.col_dim_ids) | set(view.page_dim_ids)
+        for dim_id in cube.dimension_ids:
+            if dim_id != "@" and dim_id not in used:
+                view.page_dim_ids.append(dim_id)
+        self._publish_event(EVENT_VIEW_LAYOUT_CHANGED, {
+            "view_id": view_id,
+            "cube_id": view.cube_id,
+        })
 
     def _axis_items(self, dim_id: str) -> list[DimensionItem]:
         return list(self.require_dimension_by_id(dim_id).items)
@@ -5476,7 +7019,8 @@ class _EngineCore:
                 source = "override" if is_override else "rule"
                 return CellValue(
                     value=v,
-                    explain=Explain(source=source, cube_id=cube.id, addr=addr, rule_body=expr),
+                    explain=Explain(source=source, cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id,
+                                    error_source=getattr(v, "source", None) if isinstance(v, CellError) else None),
                 )
             return CellValue(value=v, explain=Explain(source="input", cube_id=cube.id, addr=addr))
 
@@ -5494,42 +7038,43 @@ class _EngineCore:
                 computed = self._rule_evaluator.eval(expr, resolver=resolver, base_addr=addr)
                 return CellValue(
                     value=computed,
-                    explain=Explain(source="rule", cube_id=cube.id, addr=addr, rule_body=expr),
+                    explain=Explain(source="rule", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id,
+                                    error_source=getattr(computed, "source", None) if isinstance(computed, CellError) else None),
                 )
             except ZeroDivisionError:
                 return CellValue(
                     value=CellError("#DIV/0!"),
-                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#DIV/0!"),
+                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#DIV/0!"),
                 )
             except OverflowError:
                 return CellValue(
                     value=CellError("#RANGE!"),
-                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#RANGE!"),
+                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#RANGE!"),
                 )
             except TypeError:
                 return CellValue(
                     value=CellError("#VALUE!"),
-                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#VALUE!"),
+                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#VALUE!"),
                 )
             except CircularReferenceError:
                 return CellValue(
                     value=CellError("#CIRC!"),
-                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#CIRC!"),
+                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#CIRC!"),
                 )
             except SyntaxError:
                 return CellValue(
                     value=CellError("#SYNTAX!"),
-                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#SYNTAX!"),
+                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#SYNTAX!"),
                 )
             except RuleValidationError:
                 return CellValue(
                     value=CellError("#EXPRESSION!"),
-                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#EXPRESSION!"),
+                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#EXPRESSION!"),
                 )
             except Exception:
                 return CellValue(
                     value=CellError("#EXPRESSION!"),
-                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#EXPRESSION!"),
+                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#EXPRESSION!"),
                 )
             finally:
                 eval_stack.discard(key)
@@ -5544,42 +7089,43 @@ class _EngineCore:
             computed = self._rule_evaluator.eval(expr, resolver=resolver, base_addr=addr)
             return CellValue(
                 value=computed,
-                explain=Explain(source="rule", cube_id=cube.id, addr=addr, rule_body=expr),
+                explain=Explain(source="rule", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id,
+                                error_source=getattr(computed, "source", None) if isinstance(computed, CellError) else None),
             )
         except ZeroDivisionError:
             return CellValue(
                 value=CellError("#DIV/0!"),
-                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#DIV/0!"),
+                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#DIV/0!"),
             )
         except OverflowError:
             return CellValue(
                 value=CellError("#NUM!"),
-                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#NUM!"),
+                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#NUM!"),
             )
         except TypeError:
             return CellValue(
                 value=CellError("#VALUE!"),
-                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#VALUE!"),
+                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#VALUE!"),
             )
         except CircularReferenceError:
             return CellValue(
                 value=CellError("#CIRC!"),
-                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#CIRC!"),
+                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#CIRC!"),
             )
         except SyntaxError:
             return CellValue(
                 value=CellError("#SYNTAX!"),
-                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#SYNTAX!"),
+                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#SYNTAX!"),
             )
         except RuleValidationError:
             return CellValue(
                 value=CellError("#EXPRESSION!"),
-                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#EXPRESSION!"),
+                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#EXPRESSION!"),
             )
         except Exception:
             return CellValue(
                 value=CellError("#EXPRESSION!"),
-                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#EXPRESSION!"),
+                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#EXPRESSION!"),
             )
         finally:
             eval_stack.discard(key)
@@ -5588,6 +7134,11 @@ class _EngineCore:
         self, view_id: str, row_key: tuple[str, ...], col_key: tuple[str, ...], value: Any,
         channel: str | None = None,
     ) -> None:
+        # f64-domain enforcement (plan-07): programmatic callers bypass
+        # coerce_user_value — an unbounded int would hit msgpack
+        # OverflowError at the wire/fixture boundary.
+        if isinstance(value, int) and not isinstance(value, bool):
+            value = int_to_f64_domain(value)
         if _DEBUG_SET_CELL:
             print(f"DEBUG SET_CELL_BY_KEYS: called view_id={view_id}, row_key={row_key}, col_key={col_key}, value={value}")
             import traceback
@@ -5710,6 +7261,8 @@ class _EngineCore:
         return self.cell_value_for_view_rc(view_id, row=row_idx, col=col_idx)
 
     def _set_cell_hardvalue_by_idx(self, view_id: str, row_idx: int, col_idx: int, value: Any) -> None:
+        if isinstance(value, int) and not isinstance(value, bool):
+            value = int_to_f64_domain(value)
         cube = self.require_cube_by_id(self.require_view_by_id(view_id).cube_id)
         addr = self._addr_for_view_rc(view_id, row_idx, col_idx)
         prev = cube.get(addr)
@@ -5903,7 +7456,10 @@ class _EngineCore:
                 if len(addresses) <= 9:  # Only for small batches (grid rendering)
                     print(f"[DEBUG get_cells_batch] addr={addr} -> full_addr={full_addr}, value={v!r}")
                 
-                # Determine source based on whether cell has a raw value
+                # Determine source based on whether cell has a raw value.
+                # NOTE (adr-004): debug-only surface — exempt from the
+                # empty/input/rule/override vocabulary contract; no rule
+                # lookup is performed here.
                 source = "input" if v is not None else "empty"
                 result[addr] = CellValue(
                     value=v,
@@ -6226,6 +7782,7 @@ class _EngineCore:
         def _select_cube_and_seed_addr(
             cube_name: str | None,
             base_addr: tuple[str, ...],
+            strict_covered: set[str] | None = None,
         ) -> tuple[Cube, list[str]]:
             """Return (target_cube, addr_vec) for a possibly cross-cube reference.
 
@@ -6292,6 +7849,16 @@ class _EngineCore:
                 if not dim_obj.items:
                     raise KeyError(
                         f"Dimension {dim_obj.name!r} in cube {target_cube.name!r} has no items"
+                    )
+                if (
+                    strict_covered is not None
+                    and dim_obj.id != "@"
+                    and dim_obj.name.lower() not in strict_covered
+                ):
+                    raise KeyError(
+                        f"no member named for dimension {dim_obj.name!r} in "
+                        f"reference to {target_cube.name!r} — specify "
+                        f"{dim_obj.name!r}.<item> in the rule"
                     )
                 addr_vec.append(dim_obj.items[0].id)
             
@@ -6387,6 +7954,17 @@ class _EngineCore:
             token = item_name.strip()
             if not token:
                 return None
+            # Dimension item selectors (D1): %-names are reserved and resolve
+            # by structural classification — before name lookup, so a user
+            # item named "%DET" (allowed pre-D1) is shadowed, not selected.
+            if token.startswith("%"):
+                sel = token.upper()
+                if sel in MASK_SELECTOR_TOKENS:
+                    return ws.selector_item_ids(dim.id, sel)
+                raise KeyError(
+                    f"Unknown selector {item_name!r} in dimension {dim.name!r}; "
+                    f"supported selectors: %DET, %AGG"
+                )
             if token == "*":
                 return [it.id for it in dim.items]
             token_lower = token.lower()
@@ -6453,6 +8031,12 @@ class _EngineCore:
                 base_addr: tuple[str, ...],
             ) -> str:
                 text = raw.strip()
+                # Item selectors are sets — never valid as range bounds (D4).
+                if text.startswith("%"):
+                    raise RuleValidationError(
+                        f"Selector {raw!r} cannot be used as a range bound "
+                        f"in dimension {dim_name_for_error!r}"
+                    )
                 if text.startswith("$<") and text.endswith(">"):
                     inner = text[2:-1].strip()
                     if not inner:
@@ -6550,8 +8134,12 @@ class _EngineCore:
                 item_name: str,
                 base_addr: tuple[str, ...],
                 cube_name: str | None = None,
+                coerce_num: bool = True,
             ) -> float:
                 _DEBUG_ENGINE and print(f"DEBUG resolve_ref ENTRY: dim_name={dim_name!r}, item_name={item_name!r}, cube_name={cube_name!r}")
+                marker_msg = _ref_has_marker(cube_name, [(dim_name, item_name)])
+                if marker_msg is not None:
+                    raise KeyError(marker_msg)
                 # When called from a dynamic bound ($<...>), enforce single-cell resolution.
                 if getattr(self, "_in_dynamic_bound", False):
                     if ".." in item_name:
@@ -6564,7 +8152,17 @@ class _EngineCore:
                             f"Dynamic bound $<...> must resolve to a single cell; "
                             f"wildcard not allowed in dimension {dim_name!r}"
                         )
-                target_cube, seeded_addr = _select_cube_and_seed_addr(cube_name, base_addr)
+                    if item_name.strip().startswith("%"):
+                        raise RuleValidationError(
+                            f"Dynamic bound $<...> must resolve to a single cell; "
+                            f"item selectors (%DET/%AGG) not allowed in dimension {dim_name!r}"
+                        )
+                strict_covered = (
+                    {dim_name.lower()} if dim_name != "*" else None
+                )
+                target_cube, seeded_addr = _select_cube_and_seed_addr(
+                    cube_name, base_addr, strict_covered=strict_covered
+                )
 
                 # If @ dimension exists and is NOT explicitly specified (dim_name != "@"),
                 # default to @.value instead of inheriting from base_addr
@@ -6585,14 +8183,14 @@ class _EngineCore:
                     # is primarily used for cross-cube lookups where the
                     # caller wants "whatever Drivers has at this address".
                     if same_cube:
-                        return _coerce_num(cube.get(base_addr))
+                        return _maybe_coerce(coerce_num, cube.get(base_addr))
                     # Pad address for backward compatibility
                     lookup_addr_seeded = tuple(seeded_addr)
                     if len(seeded_addr) < len(target_cube.dimension_ids) and "@" in target_cube.dimension_ids:
                         at_dim = ws.dimensions.get("@")
                         if at_dim and at_dim.items:
                             lookup_addr_seeded = (at_dim.items[0].id, *seeded_addr)
-                    return _coerce_num(engine_ref._get_cell_by_addr(target_cube, lookup_addr_seeded))
+                    return _maybe_coerce(coerce_num, engine_ref._get_cell_by_addr(target_cube, lookup_addr_seeded))
 
                 dim = next(
                     (d for d in ws.dimensions.values() if d.name.lower() == dim_name.lower()),
@@ -6662,7 +8260,14 @@ class _EngineCore:
                                 if src_slot is not None and len(base_addr) == len(cube.dimension_ids):
                                     new_addr.append(base_addr[src_slot])
                                 elif target_dim is not None and target_dim.items:
-                                    new_addr.append(target_dim.items[0].id)
+                                    if dim_id == "@":
+                                        new_addr.append(target_dim.items[0].id)  # @ channel default
+                                    else:
+                                        raise KeyError(
+                                            f"no member named for dimension {target_dim.name!r} in "
+                                            f"reference to {target_cube_by_name.name!r} — specify "
+                                            f"{target_dim.name!r}.<item> in the rule"
+                                        )
                                 else:
                                     new_addr.append("")
                         
@@ -6674,7 +8279,7 @@ class _EngineCore:
                                 lookup_addr = (at_dim.items[0].id, *new_addr)
                         raw_val = engine_ref._get_cell_by_addr(target_cube_by_name, lookup_addr)
                         _DEBUG_ENGINE and print(f"DEBUG resolve_ref: _get_cell_by_addr returned {raw_val!r}")
-                        return _coerce_num(raw_val)
+                        return _maybe_coerce(coerce_num, raw_val)
                     # No cube found either - raise original error
                     raise KeyError(f"Unknown dimension: {dim_name!r}")
                 if dim.id not in target_cube.dimension_ids:
@@ -6701,7 +8306,7 @@ class _EngineCore:
                         if same_cube:
                             new_addr = list(base_addr)
                             new_addr[slot] = dim.items[idx].id
-                            return _coerce_num(cube.get(tuple(new_addr)))
+                            return _maybe_coerce(coerce_num, cube.get(tuple(new_addr)))
                         new_addr = list(seeded_addr)
                         new_addr[slot] = dim.items[idx].id
                         lookup_addr = tuple(new_addr)
@@ -6709,7 +8314,7 @@ class _EngineCore:
                             at_dim = ws.dimensions.get("@")
                             if at_dim and at_dim.items:
                                 lookup_addr = (at_dim.items[0].id, *new_addr)
-                        return _coerce_num(engine_ref._get_cell_by_addr(target_cube, lookup_addr))
+                        return _maybe_coerce(coerce_num, engine_ref._get_cell_by_addr(target_cube, lookup_addr))
                     elif item_upper == "PREV":
                         if idx - 1 < 0:
                             return CellError("#REF!")
@@ -6723,6 +8328,15 @@ class _EngineCore:
                             target_item = None
                         else:
                             target_item = dim.items[0] if item_upper == "FIRST" else dim.items[-1]
+
+                # Item selectors (%DET/%AGG) name a set — they are never valid
+                # in a scalar reference. Raise here so eval maps to #REF!; do
+                # NOT resolve to a list and leak it into scalar arithmetic.
+                if item_name.strip().startswith("%"):
+                    raise KeyError(
+                        f"Selector {item_name!r} cannot be used in a scalar "
+                        f"reference to dimension {dim_name!r}"
+                    )
 
                 if target_item is None:
                     target_item = next(
@@ -6761,7 +8375,7 @@ class _EngineCore:
                         f"Dynamic range bound in dimension {dim_name!r} evaluated to an empty value",
                     )
 
-                return _coerce_num(raw_val)
+                return _maybe_coerce(coerce_num, raw_val)
 
             def _resolve_seq_keyword_item_ids(
                 self,
@@ -6892,6 +8506,13 @@ class _EngineCore:
                     num = _coerce_num(v)
                     if isinstance(num, CellError):
                         return [num]
+                    # ISO 26300-4 §6.3.7: reference-sourced text is skipped
+                    # even when numeric-looking; raw error-sentinel strings
+                    # propagate (om-tools#215).
+                    if isinstance(v, str):
+                        if isinstance(num, str) and num in CellError._VALID_CODES:
+                            return [CellError(num)]
+                        continue
                     if num is not None:
                         try:
                             values.append(float(num))
@@ -7016,7 +8637,7 @@ class _EngineCore:
                     item_ids = _dimension_item_ids_for_name(dim, item_name)
                     if item_ids is None:
                         raise KeyError(f"Unknown item {item_name!r} in dimension {dim_name!r}")
-                    if len(item_ids) != 1:
+                    if len(item_ids) != 1 or item_name.strip().startswith("%"):
                         needs_slice = True
                     entry["item_ids"] = item_ids
                     entries.append(entry)
@@ -7025,20 +8646,19 @@ class _EngineCore:
                     if len(pairs) == 1:
                         dim_name, item_name = pairs[0]
                         result = self.resolve_ref(dim_name, item_name, base_addr, cube_name)
-                        # Treat non-numeric text as 0 (Excel/Calc behavior)
                         if isinstance(result, str):
-                            try:
-                                return float(result)
-                            except (ValueError, TypeError):
-                                return 0.0
+                            # ISO 26300-4 §6.3.7 (om-tools#214/215): reference-sourced
+                            # text is skipped, not converted — a raw error-sentinel
+                            # string propagates.
+                            if result in CellError._VALID_CODES:
+                                return CellError(result)
+                            return 0.0
                         return result
                     result = self.resolve_multi_ref(pairs, base_addr, cube_name)
-                    # Treat non-numeric text as 0 (Excel/Calc behavior)
                     if isinstance(result, str):
-                        try:
-                            return float(result)
-                        except (ValueError, TypeError):
-                            return 0.0
+                        if result in CellError._VALID_CODES:
+                            return CellError(result)
+                        return 0.0
                     return result
 
                 fixed_axes: dict[str, list[str]] = {}
@@ -7134,6 +8754,7 @@ class _EngineCore:
                             if (
                                 node_key in engine_ref._tracked_nodes
                                 and not engine_ref._dep_graph.is_dirty(node_key)
+                                and (target_cube.id, addr) not in engine_ref._thread_eval_stack()
                             ):
                                 pending_precedents.setdefault(parent_key, set()).add(node_key)
                                 v = target_cube.get(addr)
@@ -7146,12 +8767,14 @@ class _EngineCore:
                             return num
                         if num is None:
                             continue
-                        # Treat non-numeric text as 0 (Excel/Calc behavior)
-                        if isinstance(num, str):
-                            try:
-                                num = float(num)
-                            except (ValueError, TypeError):
-                                continue  # Skip text values in sum
+                        # ISO 26300-4 §6.3.7: a reference contributes only
+                        # Number/Error cells — reference-sourced text is
+                        # skipped even when numeric-looking ("123"); a raw
+                        # error-sentinel string propagates (om-tools#215).
+                        if isinstance(v, str):
+                            if isinstance(num, str) and num in CellError._VALID_CODES:
+                                return CellError(num)
+                            continue
                         total = float(total) + num
 
                     return _normalize_ieee_special(float(total))
@@ -7306,6 +8929,7 @@ class _EngineCore:
                             if (
                                 node_key in engine_ref._tracked_nodes
                                 and not engine_ref._dep_graph.is_dirty(node_key)
+                                and (target_cube.id, addr) not in engine_ref._thread_eval_stack()
                             ):
                                 pending_precedents.setdefault(parent_key, set()).add(node_key)
                                 return target_cube.get(addr)
@@ -7322,18 +8946,21 @@ class _EngineCore:
                         return float(count)
 
                     values: list[float] = []
-                    debug_count = 0
                     for raw_addr in itertools.product(*axes):
                         addr = tuple(raw_addr)
                         v = _read_cell(addr)
-                        # Debug: Check hardnumber status for first few values
-                        if debug_count < 3 and fn in ("MIN", "MAX"):
-                            is_hard = target_cube.is_user_override(addr)
-                            print(f"[DEBUG {fn}] addr={addr[-2:] if len(addr) > 2 else addr}, value={v}, is_hardnumber={is_hard}")
-                            debug_count += 1
                         num = _coerce_num(v)
                         if isinstance(num, CellError):
                             return num
+                        if isinstance(v, str):
+                            # ISO 26300-4 §6.3.7: a reference contributes
+                            # only Number/Error cells — reference-sourced
+                            # text is skipped even when numeric-looking
+                            # ("123"). A raw error-sentinel string
+                            # propagates like a CellError (om-tools#215).
+                            if isinstance(num, str) and num in CellError._VALID_CODES:
+                                return CellError(num)
+                            continue
                         if num is None:
                             continue
                         values.append(float(num))
@@ -7359,12 +8986,136 @@ class _EngineCore:
 
                 return engine_ref._evaluate_slice_node(fn.upper(), target_cube, axes_snapshot, _compute_agg)
 
+            def describe_dead_ref(
+                self,
+                dim_name: str,
+                item_name: str,
+                cube_name: str | None = None,
+                base_addr: tuple[str, ...] | None = None,
+                ref_pos: int = -1,
+            ) -> dict:
+                """Which component of a failed ref is dead — the seal-site fill
+                for CellError.source (error-tracking MVP). Probes live
+                workspace state; runs only on the error path. `rule_id` is the
+                rule being evaluated at base_addr — the rule *containing* the
+                dead ref (not a propagated cell's winner). `ref_pos` is the
+                ref literal's char offset — used with rule_id to find the
+                tombstone serving a bare ``#REF!`` marker."""
+                ref_text = (
+                    f"{cube_name}::{dim_name}.{item_name}" if cube_name
+                    else f"{dim_name}.{item_name}"
+                )
+                base: dict[str, Any] = {"kind": "dead_ref", "ref_text": ref_text}
+                rule = None
+                if base_addr is not None:
+                    rule = (
+                        ws.find_anchored_rule(cube.id, base_addr)
+                        or ws.find_rule(cube.id, base_addr, cube.dimension_ids)
+                    )
+                    if rule is not None:
+                        base["rule_id"] = rule.id
+                # span — UTF-8 byte range of the containing ref literal in the
+                # rule text (the "highlight the offending expression" field).
+                if rule is not None and ref_pos >= 0:
+                    _expr = rule.expression or ""
+                    for _sp in _scan_ref_literals(_expr):
+                        if _sp.start <= ref_pos < _sp.end:
+                            base["span"] = [
+                                len(_expr[:_sp.start].encode("utf-8")),
+                                len(_expr[:_sp.end].encode("utf-8")),
+                            ]
+                            break
+                # Bare markers — identity lives in the tombstone ledger,
+                # located via (rule_id, marker byte pos).
+                marker_kind = marker_detail = None
+                if cube_name and cube_name.strip().upper() == REF_MARKER:
+                    marker_kind, marker_detail = "cube", "unresolved reference marker in cube position"
+                elif dim_name.strip().upper() == REF_MARKER:
+                    marker_kind, marker_detail = "dim", "unresolved reference marker in dimension position"
+                elif item_name.strip().upper() == REF_MARKER:
+                    marker_kind, marker_detail = "item", f"unresolved reference marker on dimension '{dim_name}'"
+                if marker_kind is not None:
+                    out = {**base, "component_kind": marker_kind, "component_name": None,
+                           "marker_slot": marker_kind, "detail": marker_detail}
+                    if rule is not None and ref_pos >= 0:
+                        expr = rule.expression or ""
+                        for _sp in _scan_ref_literals(expr):
+                            if _sp.start <= ref_pos < _sp.end:
+                                _mi = expr.find(REF_MARKER, _sp.start, _sp.end)
+                                if _mi >= 0:
+                                    out["marker_pos"] = len(expr[:_mi].encode("utf-8"))
+                                    _tombstones.ensure_marker_tombstones(ws)
+                                    _tb = _tombstones.tombstone_for_site(ws, rule.id, out["marker_pos"])
+                                    if _tb is not None:
+                                        if _tb.get("component_name"):
+                                            out["component_name"] = _tb["component_name"]
+                                        if _tb.get("component_kind"):
+                                            out["component_kind"] = _tb["component_kind"]
+                                        if _tb.get("detail"):
+                                            out["detail"] = _tb["detail"]
+                                        out["tombstone_id"] = _tb.get("id")
+                                break
+                    return out
+                if cube_name is not None and engine_ref._find_cube_by_name(cube_name) is None:
+                    return {**base, "component_kind": "cube", "component_name": cube_name,
+                            "detail": f"references deleted cube '{cube_name}'"}
+                dim = next(
+                    (d for d in ws.dimensions.values()
+                     if d.name.lower() == dim_name.lower()),
+                    None,
+                )
+                if dim is None:
+                    return {**base, "component_kind": "dim", "component_name": dim_name,
+                            "detail": f"references deleted dimension '{dim_name}'"}
+                if item_name != "*" and not item_name.startswith("%"):
+                    item = next(
+                        (it for it in dim.items if it.name.lower() == item_name.lower()),
+                        None,
+                    )
+                    if item is None:
+                        return {**base, "component_kind": "item",
+                                "component_name": f"{dim_name}.{item_name}",
+                                "detail": f"references deleted item '{dim_name}.{item_name}'"}
+                return {**base, "component_kind": None, "component_name": None,
+                        "detail": "unresolvable reference"}
+
+            def describe_dead_pairs(
+                self,
+                pairs: list[tuple[str, str]],
+                cube_name: str | None = None,
+                base_addr: tuple[str, ...] | None = None,
+                ref_pos: int = -1,
+            ) -> dict:
+                """Multi-ref variant of describe_dead_ref — attributes the
+                first dead pair (first-error-in-arg-order is the eval
+                contract)."""
+                if cube_name is not None:
+                    d = self.describe_dead_ref("", "", cube_name, base_addr, ref_pos)
+                    if d["component_kind"] == "cube":
+                        return d
+                for dn, it in pairs:
+                    d = self.describe_dead_ref(dn, it, cube_name, base_addr, ref_pos)
+                    if d["component_kind"] is not None:
+                        d["ref_text"] = (
+                            f"{cube_name}::[{', '.join(f'{a}.{b}' for a, b in pairs)}]"
+                            if cube_name
+                            else f"[{', '.join(f'{a}.{b}' for a, b in pairs)}]"
+                        )
+                        return d
+                return {"kind": "dead_ref", "component_kind": None,
+                        "component_name": None, "detail": "unresolvable reference",
+                        "ref_text": f"[{', '.join(f'{a}.{b}' for a, b in pairs)}]"}
+
             def resolve_multi_ref(
                 self,
                 pairs: list[tuple[str, str]],
                 base_addr: tuple[str, ...],
                 cube_name: str | None = None,
+                coerce_num: bool = True,
             ) -> float:
+                marker_msg = _ref_has_marker(cube_name, pairs)
+                if marker_msg is not None:
+                    raise KeyError(marker_msg)
                 # When called from a dynamic bound ($<...>), enforce single-cell resolution.
                 if getattr(self, "_in_dynamic_bound", False):
                     # Ensure the reference resolves to exactly one cell by checking that
@@ -7379,6 +9130,11 @@ class _EngineCore:
                             raise RuleValidationError(
                                 f"Dynamic bound $<...> must resolve to a single cell; "
                                 f"wildcard not allowed in dimension {dim_name!r}"
+                            )
+                        if item_name.strip().startswith("%"):
+                            raise RuleValidationError(
+                                f"Dynamic bound $<...> must resolve to a single cell; "
+                                f"item selectors (%DET/%AGG) not allowed in dimension {dim_name!r}"
                             )
                         dim = dim_name_lower_to_dim.get(dim_name.lower())
                         if dim is None:
@@ -7395,7 +9151,10 @@ class _EngineCore:
                 if has_range:
                     return self.sum_over_ref(pairs, base_addr, cube_name)
 
-                target_cube, new_addr = _select_cube_and_seed_addr(cube_name, base_addr)
+                strict_covered = {dn.lower() for dn, _ in pairs}
+                target_cube, new_addr = _select_cube_and_seed_addr(
+                    cube_name, base_addr, strict_covered=strict_covered
+                )
 
                 # If @ dimension exists and is NOT explicitly specified in pairs,
                 # default to @.value instead of inheriting from base_addr
@@ -7427,6 +9186,12 @@ class _EngineCore:
                         else:
                             dim_obj = ws.dimensions.get(dim_id)
                             if dim_obj and dim_obj.items:
+                                if dim_obj.name.lower() not in strict_covered:
+                                    raise KeyError(
+                                        f"no member named for dimension {dim_obj.name!r} in "
+                                        f"reference to {target_cube.name!r} — specify "
+                                        f"{dim_obj.name!r}.<item> in the rule"
+                                    )
                                 aligned_addr.append(dim_obj.items[0].id)
                             else:
                                 aligned_addr.append("")
@@ -7466,6 +9231,13 @@ class _EngineCore:
                             target_item = dim.items[-1] if dim.items else None
                     if item_name == "*":
                         continue
+                    # Item selectors name a set — never valid in a scalar
+                    # multi-ref; raise so eval maps to #REF!.
+                    if item_name.strip().startswith("%"):
+                        raise KeyError(
+                            f"Selector {item_name!r} cannot be used in a scalar "
+                            f"reference to dimension {dim_name!r}"
+                        )
                     if target_item is None:
                         target_item = next(
                             (it for it in dim.items if it.name.lower() == item_name.lower()),
@@ -7487,9 +9259,9 @@ class _EngineCore:
                         "Dynamic range bound evaluated to an empty value",
                     )
 
-                return _coerce_num(raw_val)
+                return _maybe_coerce(coerce_num, raw_val)
 
-            def resolve_ctx(self, item_name: str, base_addr: tuple[str, ...]) -> float:
+            def resolve_ctx(self, item_name: str, base_addr: tuple[str, ...], coerce_num: bool = True) -> float:
                 for dim_id in cube.dimension_ids:
                     dim = ws.dimensions[dim_id]
                     slot = cube.dimension_ids.index(dim_id)
@@ -7497,7 +9269,7 @@ class _EngineCore:
                     if item is not None:
                         new_addr = list(base_addr)
                         new_addr[slot] = item.id
-                        return _coerce_num(engine_ref._get_cell_by_addr(cube, tuple(new_addr)))
+                        return _maybe_coerce(coerce_num, engine_ref._get_cell_by_addr(cube, tuple(new_addr)))
                 raise KeyError(f"Item {item_name!r} not found in any dimension of this cube")
 
             def dim_item_names(self, dim_name: str) -> list[str]:
@@ -8439,9 +10211,11 @@ class _EngineCore:
         # Fast read-only path: bulk tile queries disable dependency tracking.
         # If the value is already cached, return it immediately without
         # checking dirty flags, looking up rules, or re-evaluating.
+        # A key on the eval stack is mid-computation: re-reading it must fall
+        # through to the recursion guard, not return a stale cached value.
         if not tracking:
             v = cube.get(addr)
-            if v is not None:
+            if v is not None and (cube.id, addr) not in self._thread_eval_stack():
                 return v
 
         eval_context = self._thread_eval_context()
@@ -8468,6 +10242,7 @@ class _EngineCore:
                 and node_key in self._tracked_nodes
                 and not self._dep_graph.is_dirty(node_key)
                 and (cube.is_user_override(addr) or self._dep_graph.has_precedents(node_key))
+                and (cube.id, addr) not in eval_stack
             ):
                 eval_context.pop()
                 return v
@@ -8528,8 +10303,11 @@ class _EngineCore:
                 # Force re-evaluation of error values during recalculation
                 cube.set(addr, None)
                 v = None
-            
-            if v is not None:
+
+            # A key on the eval stack is mid-computation: its cached value is
+            # stale/partial, so fall through to the recursion guard below
+            # rather than returning it (prevents order-dependent CIRC misses).
+            if v is not None and (cube.id, addr) not in eval_stack:
                 # Check if we need to force re-evaluation to record dependencies
                 # This happens when a rule has a cached value but no dependency edges recorded yet
                 # (e.g., after loading from file where computed values are cached)
@@ -8657,6 +10435,13 @@ class _EngineCore:
                 precedents = pending_precedents.pop(node_key, set())
                 if precedents:
                     self._dep_graph.replace_precedents(node_key, precedents)
+                elif success and had_rule_body:
+                    # Rule cells that evaluated to an error without recording
+                    # precedents (e.g. "1/0") skip _commit_precedents above and
+                    # would otherwise get no dep-graph node — leaving them
+                    # unreachable by mark_dirty and include_all recompute, so
+                    # recalculate_all clears the cell and never restores it.
+                    self._dep_graph.ensure_node(node_key)
                 # Track this node even when _commit_precedents was skipped
                 # (e.g. anchored rules, cached values with no pending precedents).
                 self._tracked_nodes.add(node_key)
@@ -8694,8 +10479,6 @@ class _EngineCore:
                 source = "override"
             elif has_rule:
                 source = "rule"
-            elif is_override:
-                source = "override"
             elif v is None:
                 source = "empty"
             else:
@@ -8748,7 +10531,8 @@ class _EngineCore:
 
         if v is not None:
             rule = self._ws.find_anchored_rule(cube.id, addr)
-            rule = self._ws.find_rule(cube.id, addr, cube.dimension_ids)
+            if rule is None:
+                rule = self._ws.find_rule(cube.id, addr, cube.dimension_ids)
             # Check if this is a manual override (user explicitly set this cell)
             is_override = cube.is_user_override(addr)
             if rule is not None:
@@ -8757,15 +10541,8 @@ class _EngineCore:
                 source = "override" if is_override else "rule"
                 return CellValue(
                     value=v,
-                    explain=Explain(source=source, cube_id=cube.id, addr=addr, rule_body=expr),
-                )
-            if rule is not None:
-                expr = self._normalize_expression(rule.expression)
-                # Only "override" if user manually entered; otherwise it's "rule"
-                source = "override" if is_override else "rule"
-                return CellValue(
-                    value=v,
-                    explain=Explain(source=source, cube_id=cube.id, addr=addr, rule_body=expr),
+                    explain=Explain(source=source, cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id,
+                                    error_source=getattr(v, "source", None) if isinstance(v, CellError) else None),
                 )
             return CellValue(value=v, explain=Explain(source="input", cube_id=cube.id, addr=addr))
 
@@ -8784,32 +10561,33 @@ class _EngineCore:
                 computed = self._rule_evaluator.eval(expr, resolver=resolver, base_addr=addr)
                 return CellValue(
                     value=computed,
-                    explain=Explain(source="rule", cube_id=cube.id, addr=addr, rule_body=expr),
+                    explain=Explain(source="rule", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id,
+                                    error_source=getattr(computed, "source", None) if isinstance(computed, CellError) else None),
                 )
             except ZeroDivisionError:
                 return CellValue(
                     value=CellError("#DIV/0!"),
-                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#DIV/0!"),
+                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#DIV/0!"),
                 )
             except OverflowError:
                 return CellValue(
                     value=CellError("#NUM!"),
-                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#NUM!"),
+                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#NUM!"),
                 )
             except TypeError:
                 return CellValue(
                     value=CellError("#VALUE!"),
-                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#VALUE!"),
+                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#VALUE!"),
                 )
             except CircularReferenceError:
                 return CellValue(
                     value=CellError("#CIRC!"),
-                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#CIRC!"),
+                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#CIRC!"),
                 )
             except Exception:
                 return CellValue(
                     value=CellError("#EXPRESSION!"),
-                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#EXPRESSION!"),
+                    explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#EXPRESSION!"),
                 )
             finally:
                 eval_stack.discard(key)
@@ -8824,32 +10602,33 @@ class _EngineCore:
             computed = self._rule_evaluator.eval(expr, resolver=resolver, base_addr=addr)
             return CellValue(
                 value=computed,
-                explain=Explain(source="rule", cube_id=cube.id, addr=addr, rule_body=expr),
+                explain=Explain(source="rule", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id,
+                                error_source=getattr(computed, "source", None) if isinstance(computed, CellError) else None),
             )
         except ZeroDivisionError:
             return CellValue(
                 value=CellError("#DIV/0!"),
-                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#DIV/0!"),
+                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#DIV/0!"),
             )
         except OverflowError:
             return CellValue(
                 value=CellError("#NUM!"),
-                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#NUM!"),
+                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#NUM!"),
             )
         except TypeError:
             return CellValue(
                 value=CellError("#VALUE!"),
-                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#VALUE!"),
+                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#VALUE!"),
             )
         except CircularReferenceError:
             return CellValue(
                 value=CellError("#CIRC!"),
-                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#CIRC!"),
+                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#CIRC!"),
             )
         except Exception:
             return CellValue(
                 value=CellError("#EXPRESSION!"),
-                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, error="#EXPRESSION!"),
+                explain=Explain(source="error", cube_id=cube.id, addr=addr, rule_body=expr, rule_id=rule.id, error="#EXPRESSION!"),
             )
         finally:
             eval_stack.discard(key)
@@ -8863,45 +10642,14 @@ class _EngineCore:
             out.append(row)
         return out
 
-    def set_range(self, view_id: str, top: int, left: int, values: list[list[Any]], grow: dict | None = None) -> None:
+    def set_range(self, view_id: str, top: int, left: int, values: list[list[Any]]) -> None:
         """Set a rectangular range starting at (top,left).
 
-        ``grow`` optionally appends new items to axis dims before the write:
-        ``{"row"|"col": {"dim_id": ..., "names": [...]}}`` — the client
-        resolves the target dim and supplies space-free names; creation and
-        write land in one CompositeAction so grow+write is a single undo
-        step (ue-plan-20261205-0930--01).
+        This is a single undo step.
         """
 
         view = self.require_view_by_id(view_id)
         cube = self.require_cube_by_id(view.cube_id)
-
-        if grow:
-            axis_dims = {
-                "row": list(getattr(view, "row_dim_ids", None) or []),
-                "col": list(getattr(view, "col_dim_ids", None) or []),
-            }
-            grow_actions: list[Action] = []
-            for axis in ("row", "col"):
-                spec = grow.get(axis)
-                if not spec:
-                    continue
-                dim_id = spec.get("dim_id")
-                names = [str(n) for n in (spec.get("names") or [])]
-                if dim_id not in axis_dims[axis]:
-                    raise ValueError(f"set_range grow: dim '{dim_id}' is not on the {axis} axis")
-                if not names:
-                    continue
-                dim = self.require_dimension_by_id(dim_id)
-                existing = {it.name.strip().casefold() for it in dim.items}
-                for n in names:
-                    if n.strip().casefold() in existing:
-                        raise ValueError(f"set_range grow: duplicate item name '{n}' in dim '{dim_id}'")
-                grow_actions.append(_GrowDimensionItemsAction(engine=self, dim_id=dim_id, names=names))
-            if grow_actions:
-                grow_actions.append(_RangeWriteAction(engine=self, cube=cube, view_id=view_id, top=top, left=left, values=values))
-                self._undo.push_and_do(CompositeAction(grow_actions))
-                return
 
         actions: list[Action] = []
         for dr, row in enumerate(values):
@@ -8965,6 +10713,36 @@ class _EngineCore:
             # nodes may be cached without parent cell edges
             self._function_cache.clear()
 
+    def _validate_rhs_refs_resolvable(self, cube: Cube, expression: str) -> None:
+        """D10 write-time validation: reject scalar RHS refs that leave a
+        dimension of the referenced cube neither named nor context-resolvable
+        (shared with the rule's own cube). Suggests an explicit pin.
+
+        Untouched: same-cube refs (every dim comes from cell context),
+        aggregate-position refs (`SUM`/`AVG`/`MIN`/`MAX`/`COUNT`/`COUNTA`/
+        `SLICE` args, `..` ranges, `*` wildcards), dynamic `$<...>` bounds,
+        marker refs (`Dim.#REF!` names the dim — a deliberate TODO)."""
+        expr = self._normalize_expression(expression)
+        for span in _scan_ref_literals(expr):
+            target, missing = self._missing_scalar_ref_dims(span, expr, cube)
+            if target is None or not missing:
+                continue
+            hints = []
+            for d in missing:
+                first = d.items[0].name if d.items else "<item>"
+                if span.bracketed and span.raw.endswith("]"):
+                    fixed = span.raw[:-1] + f":{d.name}.{first}]"
+                else:
+                    fixed = f"{span.raw}:{d.name}.{first}"
+                hints.append(fixed)
+            missing_names = ", ".join(d.name for d in missing)
+            raise RuleValidationError(
+                f"Reference {span.raw!r} in scalar position leaves "
+                f"dimension(s) [{missing_names}] of cube "
+                f"{target.name!r} unspecified — specify explicitly, "
+                f"e.g. {hints[0]!r}"
+            )
+
     def _validate_rule_entry(
         self,
         cube: Cube,
@@ -9025,14 +10803,20 @@ class _EngineCore:
                 if cube_dim_id == "@":
                     fixed_item = effective_mask[idx]
                     if fixed_item is not None:
-                        axis_item_ids.append([fixed_item])
+                        if is_selector_token(fixed_item):
+                            axis_item_ids.append(self._ws.selector_item_ids(cube_dim_id, fixed_item))
+                        else:
+                            axis_item_ids.append([fixed_item])
                     else:
                         axis_item_ids.append([CHANNEL_TO_AT_ID["value"]])
                     continue
                 dim = self.require_dimension_by_id(cube_dim_id)
                 fixed_item = effective_mask[idx]
                 if fixed_item is not None:
-                    axis_item_ids.append([fixed_item])
+                    if is_selector_token(fixed_item):
+                        axis_item_ids.append(self._ws.selector_item_ids(cube_dim_id, fixed_item))
+                    else:
+                        axis_item_ids.append([fixed_item])
                 else:
                     axis_item_ids.append([it.id for it in dim.items])
             # Enable strict mode so any recursive evaluation that comes back to
@@ -9445,12 +11229,14 @@ class _EngineCore:
         if r is None:
             raise KeyError(rule_id)
         cube = self.require_cube_by_id(r.cube_id)
+        self._validate_rhs_refs_resolvable(cube, expression)
         if r.addr_mask is not None:
             self._validate_cell_rule_addr(cube, r.addr_mask, expression)
         self._ws.rules[rule_id] = r.__class__(
             id=r.id, cube_id=r.cube_id, expression=expression,
             addr_mask=r.addr_mask, targets=r.targets, is_anchored=r.is_anchored,
         )
+        self._relink_rule_tombstones(rule_id)
         self._cell_cache.clear()
 
     def update_rule(self, rule_id: str, expression: str) -> None:
@@ -9467,6 +11253,7 @@ class _EngineCore:
         cube = self.require_cube_by_id(r.cube_id)
         if self._is_whole_cube_rule_mask(cube, r.addr_mask, r.targets):
             self._validate_cross_cube_wildcard_mapping_dims(cube, expression)
+        self._validate_rhs_refs_resolvable(cube, expression)
         self._validate_rule_entry(cube, "", "", expression, addr_mask=r.addr_mask)
         self._ws.rules[rule_id] = r.__class__(
             id=r.id,
@@ -9476,6 +11263,7 @@ class _EngineCore:
             targets=r.targets,
             is_anchored=r.is_anchored,
         )
+        self._relink_rule_tombstones(rule_id)
         self._cell_cache.clear()
 
     def update_rule_full(
@@ -9551,6 +11339,7 @@ class _EngineCore:
             targets=tuple(targets),
             is_anchored=is_anchored,
         )
+        self._relink_rule_tombstones(rule_id)
         # Validation may have rebuilt the rule index while the temporary rule
         # still existed.  Since we just removed that temp rule, the index is
         # stale and must be invalidated so the next lookup rebuilds cleanly.
@@ -9645,6 +11434,13 @@ class _EngineCore:
         for dim_name, item_name in targets:
             # Infer dimension when using ``*.Item`` syntax.
             if dim_name == "*" and item_name != "*":
+                # Selectors cannot participate in dimension inference —
+                # ``*.%DET`` has no concrete item name to search for (D4).
+                if item_name.strip().startswith("%"):
+                    raise RuleValidationError(
+                        f"Dimension inference is not supported for selectors; "
+                        f"qualify the dimension explicitly instead of *.{item_name}"
+                    )
                 item_lower = item_name.lower()
                 candidate_dims: list[Any] = []
                 for dim_id in cube.dimension_ids:
@@ -9696,6 +11492,28 @@ class _EngineCore:
             if item_upper == "THIS":
                 dim_ids.append(dim.id)
                 item_ids.append("*")
+                continue
+
+            # Dimension item selectors (%DET/%AGG): the mask slot carries the
+            # canonical sentinel, resolved against current classification at
+            # match/eval time — never expanded at rule-set time (D2).
+            if item_name.strip().startswith("%"):
+                sel = item_name.strip().upper()
+                if sel not in MASK_SELECTOR_TOKENS:
+                    raise RuleValidationError(
+                        f"Unknown selector {item_name!r} in dimension {dim.name!r}; "
+                        f"supported selectors: %DET, %AGG"
+                    )
+                if use_defaults_for_unspecified:
+                    raise RuleValidationError(
+                        f"Selectors cannot be used in anchored (single-cell) rules: "
+                        f"{dim.name}.{item_name}"
+                    )
+                if mask[slot] is not None and mask[slot] != sel:
+                    raise RuleValidationError(f"Duplicate or conflicting dimension in rule target: {dim.name!r}")
+                mask[slot] = sel
+                dim_ids.append(dim.id)
+                item_ids.append(sel)
                 continue
 
             item = next((it for it in dim.items if it.name.lower() == item_name.lower()), None)
@@ -9753,6 +11571,7 @@ class _EngineCore:
 
         # Validate expression for bidirectional recurrence before any evaluation.
         self._validate_no_bidirectional_recurrence(expression)
+        self._validate_rhs_refs_resolvable(cube, expression)
         addr_mask, primary_dim_id, primary_item_id = self._resolve_rule_targets(
             cube, targets, use_defaults_for_unspecified=is_anchored
         )
@@ -9766,6 +11585,7 @@ class _EngineCore:
             cube.id, primary_dim_id, primary_item_id, expression,
             addr_mask=addr_mask, targets=tuple(targets), is_anchored=is_anchored
         )
+        self._relink_rule_tombstones(rule.id)
         self._cell_cache.clear()
         
         # For anchored rules, invalidate the specific cell to trigger format updates
@@ -9806,6 +11626,7 @@ class _EngineCore:
             is_anchored = rule.get("is_anchored", False)
             cube = self.require_cube_by_id(cube_id)
             expression = self._normalize_expression(expression)
+            self._validate_rhs_refs_resolvable(cube, expression)
             addr_mask, primary_dim_id, primary_item_id = self._resolve_rule_targets(
                 cube, targets, use_defaults_for_unspecified=is_anchored
             )
@@ -9936,126 +11757,6 @@ class _CellEditAction(Action):
         self.engine._on_cell_value_changed(self.cube.id, self.addr)
 
 
-@dataclass
-class _GrowDimensionItemsAction(Action):
-    """Append names as new items to a dimension — the set_range ``grow``
-    step. New items land at the end of ``dim.items`` (the ungraphed
-    outline tail), matching the paste-growth placement contract.
-
-    Undo removes exactly the created items through the canonical
-    deletion cascade — safe because cell writes in the same composite
-    revert first, so nothing outside this action references the items
-    when they are removed.
-    """
-
-    engine: "_EngineCore"
-    dim_id: str
-    names: list[str]
-    created_ids: list[str] = field(default_factory=list)
-    _items: list[Any] = field(default_factory=list)
-    description: str = "Add dimension items (paste growth)"
-
-    def do(self) -> None:
-        from lib_openm.model import OutlineNode
-
-        dim = self.engine.require_dimension_by_id(self.dim_id)
-        # Col-width remap bookkeeping — same as _add_dimension_item.
-        affected_views: list[tuple[str, list[tuple[str, ...]], dict[int, int]]] = []
-        for view in self.engine._ws.views.values():
-            if self.dim_id in view.col_dim_ids:
-                old_keys = self.engine.view_col_keys(view.id)
-                old_widths = dict(view.col_widths)
-                affected_views.append((view.id, old_keys, old_widths))
-
-        if not self._items:
-            for name in self.names:
-                item = dim.add_item(name)
-                self._items.append(item)
-                self.created_ids.append(item.id)
-        else:
-            # Redo after undo: re-attach the same items so cell writes in
-            # the same composite keep resolving the same item ids.
-            existing = {it.id for it in dim.items}
-            for item in self._items:
-                if item.id not in existing:
-                    dim.items.append(item)
-        for item in self._items:
-            for view in self.engine._ws.views.values():
-                if getattr(view, "row_outline", None) and getattr(view, "row_dim_ids", None):
-                    if view.row_dim_ids and view.row_dim_ids[0] == self.dim_id:
-                        if not any(getattr(n, "item_id", None) == item.id for n in view.row_outline):
-                            view.row_outline.append(OutlineNode(label=item.name, item_id=item.id, children=[]))
-
-        for view_id, old_keys, old_widths in affected_views:
-            self.engine._remap_view_col_widths(view_id, old_keys, old_widths)
-        for item in self._items:
-            self.engine._publish_event(EVENT_DIMENSION_ITEM_CREATED, {
-                "dim_id": self.dim_id,
-                "item_id": item.id,
-                "name": item.name,
-            })
-        self.engine._invalidate_slice_dependent_rules()
-
-    def undo(self) -> None:
-        if not self.created_ids:
-            return
-        self.engine.delete_dimension_items(self.dim_id, list(self.created_ids))
-
-
-@dataclass
-class _RangeWriteAction(Action):
-    """Write a rect of hardvalues with addresses resolved lazily at do()
-    time — required when a grow action in the same composite creates the
-    target items first (rc resolution sees the post-growth axes).
-    Semantics identical to _CellEditAction per cell.
-    """
-
-    engine: "_EngineCore"
-    cube: Cube
-    view_id: str
-    top: int
-    left: int
-    values: list[list[Any]]
-    changes: list[tuple[tuple[str, ...], Any, Any]] | None = None
-    description: str = "Set range values"
-
-    def do(self) -> None:
-        if self.changes is None:
-            row_keys = self.engine.view_row_keys(self.view_id)
-            col_keys = self.engine.view_col_keys(self.view_id)
-            self.changes = []
-            for dr, row in enumerate(self.values):
-                for dc, v in enumerate(row):
-                    r, c = self.top + dr, self.left + dc
-                    if r >= len(row_keys) or c >= len(col_keys):
-                        continue
-                    addr = self.engine._addr_for_view_ids(
-                        self.view_id, row_key=row_keys[r], col_key=col_keys[c]
-                    )
-                    prev = self.cube.get(addr)
-                    if prev == v:
-                        continue
-                    self.changes.append((addr, prev, v))
-        for addr, _before, after in self.changes:
-            self.cube.set(addr, after)
-            if after is not None:
-                self.cube.user_override_addrs.add(addr)
-            else:
-                self.cube.user_override_addrs.discard(addr)
-            self.engine._cell_cache.clear()
-            self.engine._on_cell_value_changed(self.cube.id, addr)
-
-    def undo(self) -> None:
-        for addr, before, _after in self.changes or []:
-            self.cube.set(addr, before)
-            if before is not None:
-                self.cube.user_override_addrs.add(addr)
-            else:
-                self.cube.user_override_addrs.discard(addr)
-            self.engine._cell_cache.clear()
-            self.engine._on_cell_value_changed(self.cube.id, addr)
-
-
 @dataclass(frozen=True)
 class _BatchCellEditAction(Action):
     """Set many cell hardvalues with a single cache clear and dep-graph pass."""
@@ -10097,6 +11798,12 @@ class _BatchCellEditAction(Action):
         })
 
 
+
+def _maybe_coerce(coerce: bool, value: Any) -> Any:
+    """``_coerce_num`` gated on a flag — raw reads (aggregate numeric
+    projection, om-tools#215) pass ``False`` to see stored cell types."""
+    return _coerce_num(value) if coerce else value
+
 def _coerce_num(value: Any) -> float:
     """Best-effort numeric coercion for arithmetic contexts.
 
@@ -10105,9 +11812,12 @@ def _coerce_num(value: Any) -> float:
     - CellError objects are passed through unchanged so they can propagate.
     - Error strings (all valid CellError codes) are passed
       through unchanged so they can propagate.
-    - Other *text* values are left as-is so string literals like
-      ``"test"`` survive round-trips through the resolver and can be
-      compared by the rule engine (e.g. ``IF(ref="test", TRUE, FALSE)``).
+    - Other *text* values are left as-is — ISO 26300-4 §6.3.5 makes
+      Text→Number conversion an evaluator choice, and OM returns
+      ``#VALUE!`` for text in numeric contexts (om-tools#214). Keeping
+      the string preserves provenance so ``_coerce_number`` in the rule
+      engine emits ``#VALUE!`` exactly as it does for scalar text, and
+      so comparisons like ``IF(ref="test", TRUE, FALSE)`` keep working.
     - Non-string values fall back to ``float(..)`` with ``0.0`` on
       failure.
     """
@@ -10120,16 +11830,11 @@ def _coerce_num(value: Any) -> float:
         return value  # type: ignore[return-value]
 
     if isinstance(value, str):
-        # Preserve error sentinels exactly using CellError's valid codes.
-        if value in CellError._VALID_CODES:
-            return value  # type: ignore[return-value]
-        # Treat numeric-looking strings as numbers, but keep arbitrary
-        # text (e.g. "test") as a real string so equality comparisons
-        # work as expected.
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return value  # type: ignore[return-value]
+        # Preserve error sentinels exactly using CellError's valid codes;
+        # leave all other text untouched — numeric-looking strings are
+        # NOT converted (om-tools#214): referenced text behaves like
+        # text written in a rule, matching the zig engine.
+        return value  # type: ignore[return-value]
 
     try:
         return float(value)

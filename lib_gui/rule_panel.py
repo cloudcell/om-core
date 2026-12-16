@@ -353,11 +353,29 @@ class RulePanel(QtWidgets.QWidget):
         if targets:
             target_parts: list[str] = []
             all_wildcards = True
+            dims_by_name: dict[str, dict] = {}
+            if self._workspace_read_model is not None:
+                dims_by_name = {
+                    d.get("name", "").lower(): d
+                    for d in self._workspace_read_model.list_dimensions()
+                }
             for dim_name, item_name in targets:
                 if item_name == "*":
                     target_parts.append(f"{dim_name}.*")
                 elif item_name.upper() in {"THIS", "PREV", "NEXT", "FIRST", "LAST"}:
                     target_parts.append(f"{dim_name}[{item_name}]")
+                    all_wildcards = False
+                elif not item_name.startswith("%") and item_name != "#REF!":
+                    # A stored target name that no longer resolves to a live
+                    # item (or dim) renders as Dim.#REF! — never the raw dead
+                    # name. item_list absent → not loaded → keep verbatim.
+                    dim = dims_by_name.get(dim_name.lower())
+                    item_list = dim.get("item_list") if dim else None
+                    live = (
+                        item_list is None
+                        or any(it.get("name", "").lower() == item_name.lower() for it in item_list)
+                    )
+                    target_parts.append(f"{dim_name}.{item_name if live else '#REF!'}")
                     all_wildcards = False
                 else:
                     target_parts.append(f"{dim_name}.{item_name}")
@@ -410,12 +428,19 @@ class RulePanel(QtWidgets.QWidget):
                 if channel_name:
                     parts.append(f"@.{channel_name}")
                 else:
-                    parts.append(item_id)
+                    parts.append("@.#REF!")
                 continue
             items = dim.get("items", [])
-            item_name = next((it.get("name", item_id) for it in items if it.get("id") == item_id), item_id)
+            # Selector sentinels (%DET/%AGG) have no matching item — render
+            # them verbatim instead of leaking the raw token as an item name.
+            if isinstance(item_id, str) and item_id.strip().upper() in ("%DET", "%AGG"):
+                parts.append(f"{dim.get('name', dim_id)}.{item_id.strip().upper()}")
+                continue
+            # A mask slot holding a dead id (deleted item) renders as
+            # Dim.#REF! — never leak the raw item id.
+            item_name = next((it.get("name") for it in items if it.get("id") == item_id), None)
             dim_name = dim.get("name", dim_id)
-            parts.append(f"{dim_name}.{item_name}")
+            parts.append(f"{dim_name}.{item_name if item_name is not None else '#REF!'}")
 
         if not parts:
             result = whole_cube_label()

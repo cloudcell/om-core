@@ -47,6 +47,10 @@ QUERY_TYPE_TO_TOPIC: dict[str, str] = {
     "cube_detail": "query.cube.detail",
     "cube_list": "query.cube.list",
     "cube_detach_impact": "query.cube.detach_impact",
+    "attach_impact": "query.cube.attach_impact",
+    "unresolved_refs": "query.rule.unresolved_refs",
+    "error_count": "query.diagnostics.error_count",
+    "serialize_tombstones": "query.tombstones.serialize",
     "cube_rule_counts": "query.cube.rule_counts",
     # Cell domain
     "cell_detail": "query.cell.value",
@@ -62,6 +66,8 @@ QUERY_TYPE_TO_TOPIC: dict[str, str] = {
     "rule_detail": "query.rule.detail",
     "rule_target_resolve": "query.rule.target_resolve",
     "rule_coverage": "query.rule.coverage",
+    # Webview vocabulary alias for rule_coverage (same payload either way).
+    "view_rule_coverage": "query.rule.coverage",
     # UDF domain
     "udf_list": "query.udf.list",
     "udf_detail": "query.udf.detail",

@@ -31,11 +31,13 @@ class _AstRef:
         item_name: str,
         cube_name: str | None = None,
         allow_seq_keywords: bool = False,
+        pos: int = -1,
     ):
         self.cube_name = cube_name
         self.dim_name = dim_name
         self.item_name = item_name
         self.allow_seq_keywords = allow_seq_keywords
+        self.pos = pos  # char offset of the ref literal (error-source sites)
 
 
 class _AstMultiRef:
@@ -51,10 +53,12 @@ class _AstMultiRef:
         pairs: list[tuple[str, str]],
         cube_name: str | None = None,
         allow_seq_keywords: bool = False,
+        pos: int = -1,
     ):
         self.pairs = pairs
         self.cube_name = cube_name
         self.allow_seq_keywords = allow_seq_keywords
+        self.pos = pos
 
 
 class _AstDynamicMultiRef:
@@ -71,10 +75,12 @@ class _AstDynamicMultiRef:
         pairs: list[tuple[str, str]],
         dynamic_calls: list[_AstCall],
         cube_name: str | None = None,
+        pos: int = -1,
     ):
         self.pairs = pairs  # Static (dim, item) pairs
         self.dynamic_calls = dynamic_calls  # Function calls like DESC()
         self.cube_name = cube_name
+        self.pos = pos
 
 
 class _AstCtxRef:

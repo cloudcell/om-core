@@ -190,6 +190,7 @@ class RemoteEngine:
         self._batch_invalidation_pending = False
         self._cached_workspace: Workspace | None = None
         self._local_ws: Workspace | None = workspace
+        self._dims_order_stale: set[str] = set()
         self._ws_lock = threading.Lock()
 
         # Load initial workspace into the server.
@@ -297,7 +298,11 @@ class RemoteEngine:
             # Restore dimension item order from the local copy. The server may
             # serialize dimension items in a different order (e.g., sorted), which
             # breaks page chip dropdowns and the @ dimension layout.
+            # Dims whose order was just changed by a structural op are excepted:
+            # the server's post-op order is canonical (items := flatten + tail),
+            # so the local mirror adopts it instead of masking it.
             if self._local_ws is not None:
+                self._accept_server_dim_order(ws_from_server)
                 self._restore_dimension_item_order(ws_from_server, self._local_ws)
             # Merge rule targets from the local copy as a fallback. The server
             # DTO now includes targets resolved from addr_mask, but the local
@@ -316,6 +321,28 @@ class RemoteEngine:
                         server_cube.user_override_addrs |= local_cube.user_override_addrs
             self._cached_workspace = ws_from_server
             return self._cached_workspace
+
+    def _accept_server_dim_order(self, server_ws: Workspace) -> None:
+        """Adopt the server's canonical item order for dims marked stale.
+
+        After a structural op (group/move/ungroup/delete) the server maintains
+        dim.items = flatten(effective order) + ungraphed tail. The local
+        workspace has no graph, so its stale order must yield — otherwise
+        _restore_dimension_item_order would re-mask the canonical order.
+        """
+        if not self._dims_order_stale or self._local_ws is None:
+            return
+        for dim_id in self._dims_order_stale:
+            server_dim = server_ws.dimensions.get(dim_id)
+            local_dim = self._local_ws.dimensions.get(dim_id)
+            if server_dim is None or local_dim is None:
+                continue
+            local_by_id = {it.id: it for it in local_dim.items}
+            ordered = [local_by_id.get(it.id, it) for it in server_dim.items]
+            server_ids = {it.id for it in server_dim.items}
+            ordered += [it for it in local_dim.items if it.id not in server_ids]
+            local_dim.items = ordered
+        self._dims_order_stale.clear()
 
     def _restore_dimension_item_order(self, server_ws: Workspace, local_ws: Workspace) -> None:
         """Reorder items in server_ws dimensions to match local_ws order.
@@ -730,6 +757,12 @@ class RemoteEngine:
             dim = self._local_ws.dimensions[dim_id]
             by_id = {it.id: it for it in dim.items}
             dim.items = [by_id[i] for i in item_ids if i in by_id]
+            # The canonical write supersedes any legacy sparse override —
+            # and for graphed dims the server canonicalizes to
+            # flatten+tail, so the mirror must adopt server order on the
+            # next fetch rather than hold the requested permutation.
+            object.__setattr__(dim, "_root_order_override", None)
+            self._dims_order_stale.add(dim_id)
         self._invalidate_workspace_cache()
         publish_events(self, result.get("events", []))
 
@@ -796,9 +829,10 @@ class RemoteEngine:
         self._invalidate_workspace_cache()
         publish_events(self, result.get("events", []))
 
-    def detach_dimension_from_cube(self, cube_id: str, dim_id: str) -> None:
+    def detach_dimension_from_cube(self, cube_id: str, dim_id: str, retain_item: str | None = None) -> None:
         result = self._rpc(
-            RpcMethod.DETACH_DIMENSION, cube_id=cube_id, dim_id=dim_id
+            RpcMethod.DETACH_DIMENSION, cube_id=cube_id, dim_id=dim_id,
+            retain_item=retain_item,
         )
         # Update _local_ws to stay in sync with server state
         if self._local_ws is not None:
@@ -1388,6 +1422,7 @@ class RemoteEngine:
                 cube_id=result.get("cube_id", ""),
                 addr=tuple(result.get("addr_key", "").split("|")) if result.get("addr_key") else (),
                 rule_body=result.get("rule_expression"),
+                rule_id=result.get("rule_id"),
             ),
         )
 
@@ -1672,6 +1707,7 @@ class RemoteEngine:
             kw["parent_group_id"] = parent_group_id
         result = self._rpc(RpcMethod.CREATE_GROUP, **kw)
         if isinstance(result, dict):
+            self._dims_order_stale.add(dim_id)
             self._invalidate_workspace_cache()
             publish_events(self, result.get("events", []))
             data = result.get("data", result)
@@ -1688,6 +1724,7 @@ class RemoteEngine:
             name=name,
         )
         if isinstance(result, dict):
+            self._dims_order_stale.add(dim_id)
             self._invalidate_workspace_cache()
             publish_events(self, result.get("events", []))
             return result.get("data", result)
@@ -1700,6 +1737,7 @@ class RemoteEngine:
             item_ids=item_ids,
             group_node_id=group_node_id,
         )
+        self._dims_order_stale.add(dim_id)
         self._invalidate_workspace_cache()
         if isinstance(result, dict):
             publish_events(self, result.get("events", []))
@@ -1710,6 +1748,7 @@ class RemoteEngine:
             dim_id=dim_id,
             item_ids=item_ids,
         )
+        self._dims_order_stale.add(dim_id)
         self._invalidate_workspace_cache()
         if isinstance(result, dict):
             publish_events(self, result.get("events", []))
@@ -1737,6 +1776,7 @@ class RemoteEngine:
             group_node_id=group_node_id,
             promote_children=promote_children,
         )
+        self._dims_order_stale.add(dim_id)
         self._invalidate_workspace_cache()
         if isinstance(result, dict):
             publish_events(self, result.get("events", []))
@@ -1763,6 +1803,7 @@ class RemoteEngine:
         if anchor_node_id is not None:
             kw["anchor_node_id"] = anchor_node_id
         result = self._rpc(RpcMethod.MOVE_NODES, **kw)
+        self._dims_order_stale.add(dim_id)
         self._invalidate_workspace_cache()
         if isinstance(result, dict):
             publish_events(self, result.get("events", []))
@@ -1785,6 +1826,7 @@ class RemoteEngine:
         if anchor_node_id is not None:
             kw["anchor_node_id"] = anchor_node_id
         result = self._rpc(RpcMethod.PLACE_ITEM_NODES, **kw)
+        self._dims_order_stale.add(dim_id)
         self._invalidate_workspace_cache()
         if isinstance(result, dict):
             publish_events(self, result.get("events", []))
@@ -1809,6 +1851,7 @@ class RemoteEngine:
         if anchor_node_id is not None:
             kw["anchor_node_id"] = anchor_node_id
         result = self._rpc(RpcMethod.REORDER_NODES, **kw)
+        self._dims_order_stale.add(dim_id)
         self._invalidate_workspace_cache()
         if isinstance(result, dict):
             publish_events(self, result.get("events", []))
@@ -2046,9 +2089,10 @@ class RemoteEngine:
         except Exception:
             pass
 
-    def analyze_detach_dimension_from_cube(self, cube_id: str, dim_id: str) -> dict:
+    def analyze_detach_dimension_from_cube(self, cube_id: str, dim_id: str, retain_item: str | None = None) -> dict:
         try:
-            return self._rpc(RpcMethod.ANALYZE_DETACH, cube_id=cube_id, dim_id=dim_id)
+            return self._rpc(RpcMethod.ANALYZE_DETACH, cube_id=cube_id, dim_id=dim_id,
+                             retain_item=retain_item)
         except Exception:
             return {}
 

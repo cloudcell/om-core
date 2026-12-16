@@ -284,7 +284,10 @@ def run_gui_in_thread() -> tuple[threading.Thread, Any, QtWidgets.QApplication, 
         app.sendPostedEvents()
         time.sleep(0.05)
 
-    qt_thread = threading.Thread(target=qt_thread_target, daemon=False)
+    # daemon=True: a Qt thread that outlives its caller (e.g. a test that
+    # never quits the app) must not block process exit — a leaked
+    # non-daemon thread deadlocks pytest-xdist worker teardown.
+    qt_thread = threading.Thread(target=qt_thread_target, daemon=True)
     qt_thread.start()
 
     timeout = 30.0

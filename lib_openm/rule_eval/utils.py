@@ -34,12 +34,17 @@ class CellError:
         "#EXPRESSION!",  # family 7: expression fallback
     })
 
-    __slots__ = ("code",)
+    __slots__ = ("code", "source")
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, source: dict | None = None) -> None:
         if code not in self._VALID_CODES:
             raise ValueError(f"Invalid error code: {code!r}")
         self.code: str = code
+        # Optional structured provenance: {kind, detail, component_kind,
+        # component_name, ref_text, rule_id, span} — filled at the seal site
+        # for dead references, enriched at the explain layer. Never
+        # serialized; re-derived on load.
+        self.source = source
 
     def __str__(self) -> str:
         return self.code

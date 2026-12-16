@@ -18,8 +18,12 @@ class CubeResolver:
         item_name: str,
         base_addr: tuple[str, ...],
         cube_name: str | None = None,
+        coerce_num: bool = True,
     ) -> float:
-        """Return numeric value of the cell at base_addr with dim_name's slot replaced by item_name."""
+        """Return numeric value of the cell at base_addr with dim_name's slot replaced by item_name.
+
+        ``coerce_num=False`` returns the raw stored value (aggregates' ISO
+        6.3.7 numeric projection inspects stored types; om-tools#215)."""
         raise NotImplementedError
 
     def resolve_multi_ref(
@@ -27,6 +31,7 @@ class CubeResolver:
         pairs: list[tuple[str, str]],
         base_addr: tuple[str, ...],
         cube_name: str | None = None,
+        coerce_num: bool = True,
     ) -> float:
         """Return numeric value after applying multiple dim:item overrides to base_addr."""
         raise NotImplementedError

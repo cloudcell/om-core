@@ -547,6 +547,16 @@ def load_workspace_profiled(path: str) -> tuple[Workspace, dict[str, Any]]:
         
         ws.cubes[cube_id] = cube
         cube_count += 1
+    # Invariant R11: a cube may not reference an empty dimension — the
+    # cube would have a zero-cardinality address space. Reject the import
+    # with a descriptive error rather than loading a degenerate model.
+    for cube in ws.cubes.values():
+        for did in cube.dimension_ids:
+            dim = ws.dimensions.get(did)
+            if dim is not None and did != "@" and not dim.items:
+                raise ValueError(
+                    f"Model file is invalid: cube '{cube.name}' references "
+                    f"dimension '{dim.name}' which has no items")
     profile["timings_ms"]["hydrate_cubes"] = int((time.perf_counter() - t0) * 1000.0)
     profile["counts"]["cubes"] = cube_count
     profile["counts"]["cube_cells_loaded"] = cube_cells_loaded

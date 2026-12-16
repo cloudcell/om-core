@@ -205,13 +205,10 @@ def cmd_set_range_values(
     top: int,
     left: int,
     values: list[list[Any]],
-    grow: dict | None = None,
 ) -> dict:
     """Set a rectangular range of cell values.
 
-    Maps to engine.set_range(view_id, top, left, values, grow).
-    ``grow`` = {"row"|"col": {"dim_id": ..., "names": [...]}} — appends
-    the named items to the axis dim inside the same undo step.
+    Maps to engine.set_range(view_id, top, left, values).
     """
     if not view_id:
         raise ValueError("view_id is required")
@@ -222,7 +219,7 @@ def cmd_set_range_values(
     if left < 0:
         raise ValueError("left must be non-negative")
 
-    ctx.engine.set_range(view_id, top, left, values, grow=grow)
+    ctx.engine.set_range(view_id, top, left, values)
     total = sum(len(row) for row in values)
     return {"affected": total, "property": "range", "view_id": view_id}
 
@@ -353,18 +350,24 @@ def cmd_attach_dimension_to_cube(
     cube_id: str,
     dim_id: str,
     default_item_id: str | None = None,
+    ref_resolution: str | None = None,
 ) -> dict:
     """Attach a dimension to a cube.
 
-    Maps to engine.attach_dimension_to_cube(cube_id, dim_id, default_item_id).
-    Also migrates existing cube data to the new dimensionality.
+    Maps to engine.attach_dimension_to_cube(cube_id, dim_id, default_item_id,
+    ref_resolution). Also migrates existing cube data to the new dimensionality.
+    `ref_resolution` ('pin'|'mark'|'leave') decides how RHS rule refs that
+    leave the new dimension unspecified are rewritten; when unresolved refs
+    exist and it is absent the engine refuses with an impact payload.
     """
     if not cube_id:
         raise ValueError("cube_id is required")
     if not dim_id:
         raise ValueError("dim_id is required")
 
-    ctx.engine.attach_dimension_to_cube(cube_id, dim_id, default_item_id=default_item_id)
+    ctx.engine.attach_dimension_to_cube(
+        cube_id, dim_id, default_item_id=default_item_id, ref_resolution=ref_resolution
+    )
 
     # Migrate data and user_override_addrs to new dimensionality
     ws = ctx.engine.workspace if hasattr(ctx.engine, "workspace") else None

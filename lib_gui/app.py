@@ -6616,6 +6616,13 @@ class MainWindow(QtWidgets.QMainWindow):
         form.addRow("Items", le_new_items)
         row_default = form.rowCount()
         form.addRow("Default item", cb_default)
+        _default_tip = (
+            "Optional — defaults to the dimension's first item.\n"
+            "Existing cell data, overrides, and anchored rules land on this item's "
+            "slice of the new dimension, and views select it on the page axis."
+        )
+        cb_default.setToolTip(_default_tip)
+        form.itemAt(row_default, QtWidgets.QFormLayout.ItemRole.LabelRole).widget().setToolTip(_default_tip)
 
         def _refresh() -> None:
             is_new = cb_dim.currentData() == _NEW_SENTINEL

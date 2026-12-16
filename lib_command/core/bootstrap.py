@@ -917,7 +917,33 @@ def register_default_commands(registry: CommandRegistry | None = None) -> Comman
             CommandCategory.DATA,
             cmd_attach_dimension_to_cube,
             description="Attach a dimension to a cube",
-            params={"cube_id": str, "dim_id": str, "default_item_id": object},
+            params={"cube_id": str, "dim_id": str, "default_item_id": object, "ref_resolution": object},
+        )
+
+    if not registry.is_registered("repair_unresolved_refs"):
+        def _cmd_repair_unresolved_refs(ctx: Any, overrides: object = None) -> dict:
+            return ctx.engine.repair_unresolved_refs(overrides=overrides)
+
+        registry.register(
+            "repair_unresolved_refs",
+            "Repair Unresolved Refs",
+            CommandCategory.DATA,
+            _cmd_repair_unresolved_refs,
+            description="Repair unresolved RHS rule refs (under-specified refs get an explicit pin; Dim.#REF! markers get the item slot replaced)",
+            params={"overrides": object},
+        )
+
+    if not registry.is_registered("load_tombstones"):
+        def _cmd_load_tombstones(ctx: Any, payload: object = None) -> dict:
+            return ctx.engine.load_tombstones(payload or {})
+
+        registry.register(
+            "load_tombstones",
+            "Load Tombstones",
+            CommandCategory.DATA,
+            _cmd_load_tombstones,
+            description="Install tombstone ledger records from a tombstones.json payload (sites validated against current rule text)",
+            params={"payload": object},
         )
 
     if not registry.is_registered("set_view_axes"):

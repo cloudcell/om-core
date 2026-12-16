@@ -118,9 +118,19 @@ class DependencyGraph:
         deps = self._edges.get(node, set())
         return [n.key for n in deps]
 
+    def dependents_iter(self, key: str) -> Iterator[str]:
+        """Yield dependent keys without materializing a list."""
+        node = self._nodes.get(key)
+        if node is None:
+            return
+        for n in self._edges.get(node, ()):
+            yield n.key
+
     # -- dirty tracking -----------------------------------------------
     def mark_dirty(self, key: str) -> None:
-        node = self.ensure_node(key)
+        node = self._nodes.get(key)
+        if node is None:
+            node = self.ensure_node(key)
         self._dirty.add(node)
 
     def clear_dirty(self, key: str) -> None:
