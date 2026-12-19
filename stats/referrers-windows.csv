@@ -1645,3 +1645,7 @@ observed_at_utc,window,rank,referrer,visits_14d,unique_visitors_14d
 2026-12-19T12:27:50Z,rolling_14d,2,Google,2,1
 2026-12-19T12:27:50Z,rolling_14d,3,cloudcell.github.io,1,1
 2026-12-19T12:27:50Z,rolling_14d,4,linkedin.com,1,1
+2026-12-19T21:27:31Z,rolling_14d,1,github.com,2,2
+2026-12-19T21:27:31Z,rolling_14d,2,Google,2,1
+2026-12-19T21:27:31Z,rolling_14d,3,cloudcell.github.io,1,1
+2026-12-19T21:27:31Z,rolling_14d,4,linkedin.com,1,1
