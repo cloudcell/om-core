@@ -1734,3 +1734,5 @@ observed_at_utc,window,rank,referrer,visits_14d,unique_visitors_14d
 2026-12-30T23:17:54Z,rolling_14d,2,claude.ai,1,1
 2026-12-31T06:44:29Z,rolling_14d,1,Google,1,1
 2026-12-31T06:44:29Z,rolling_14d,2,claude.ai,1,1
+2026-12-31T19:57:33Z,rolling_14d,1,Google,1,1
+2026-12-31T19:57:33Z,rolling_14d,2,claude.ai,1,1
